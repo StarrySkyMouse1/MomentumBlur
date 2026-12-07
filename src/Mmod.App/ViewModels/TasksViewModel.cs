@@ -550,7 +550,7 @@ public partial class TasksViewModel : ObservableObject
                 RenderNodeStatus.Skipped => "已跳过",
                 _ => "待执行",
             };
-            DetailNodes.Add(new TaskNodeItem(state, $"节点 {node.Sequence + 1} · 阶段 {node.StageNumber}", statusText));
+            DetailNodes.Add(new TaskNodeItem(node, state, statusText));
         }
 
         foreach (var log in _repository.GetLogs(value.Record.Id, 20).TakeLast(20))
@@ -626,6 +626,33 @@ public partial class TasksViewModel : ObservableObject
         if (SelectedTask is null) return;
         var path = File.Exists(SelectedTask.Record.OutputPath) ? SelectedTask.Record.OutputPath : Path.GetDirectoryName(SelectedTask.Record.OutputPath);
         if (!string.IsNullOrWhiteSpace(path) && (File.Exists(path) || Directory.Exists(path))) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{SelectedTask.Record.OutputPath}\"") { UseShellExecute = true });
+    }
+
+    [RelayCommand]
+    private async Task OpenNodeClipAsync(TaskNodeItem? item)
+    {
+        if (item?.CompletedClipPath is not { } path)
+            return;
+
+        if (!File.Exists(path))
+        {
+            await Services.DialogServiceLocator.Current.ShowInfoAsync("片段文件不可用", $"找不到已完成的片段：\n{path}");
+            return;
+        }
+
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                UseShellExecute = true,
+                ArgumentList = { "/select,", Path.GetFullPath(path) },
+            });
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            await Services.DialogServiceLocator.Current.ShowInfoAsync("无法打开资源管理器", ex.Message);
+        }
     }
 
     [RelayCommand]
@@ -828,9 +855,13 @@ public enum ReplayNodeLevel
     Record,
 }
 
-/// <summary>任务详情「节点进度」一行。</summary>
-public sealed record TaskNodeItem(TaskPresentationState State, string Label, string Value)
+/// <summary>队列和任务详情中的节点行。</summary>
+public sealed record TaskNodeItem(RenderNodeRecord Node, TaskPresentationState State, string Value)
 {
+    public string Label => $"节点 {Node.Sequence + 1} · 阶段 {Node.StageNumber}";
+    public string? CompletedClipPath => Node.Status == RenderNodeStatus.Completed ? Node.ClipPath : null;
+    public bool HasCompletedClip => !string.IsNullOrWhiteSpace(CompletedClipPath);
+
     /// <summary>节点徽标语义等级，直接绑定 ui:InfoBadge 的 Severity。</summary>
     public Wpf.Ui.Controls.InfoBadgeSeverity Severity => State switch
     {
@@ -1013,6 +1044,6 @@ public sealed class TaskListItem
             RenderNodeStatus.Skipped => "已跳过",
             _ => "等待中",
         };
-        return new TaskNodeItem(state, $"节点 {node.Sequence + 1} · 阶段 {node.StageNumber}", value);
+        return new TaskNodeItem(node, state, value);
     }
 }

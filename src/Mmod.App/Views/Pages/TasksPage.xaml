@@ -13,6 +13,17 @@
         <conv:TaskProgressBrushConverter x:Key="ProgressBrush"/>
         <conv:BooleanToControlAppearanceConverter x:Key="SegmentAppearance"/>
 
+        <Style x:Key="NodeClipButtonStyle" TargetType="{x:Type ui:Button}" BasedOn="{StaticResource {x:Type ui:Button}}">
+            <Setter Property="Content" Value="定位片段"/>
+            <Setter Property="ToolTip" Value="在资源管理器中显示已完成的片段"/>
+            <Setter Property="Padding" Value="6,2"/>
+            <Setter Property="Margin" Value="8,0,0,0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Visibility" Value="{Binding HasCompletedClip, Converter={StaticResource BoolToVis}}"/>
+            <Setter Property="Command" Value="{Binding DataContext.OpenNodeClipCommand, RelativeSource={RelativeSource AncestorType=Page}}"/>
+            <Setter Property="CommandParameter" Value="{Binding}"/>
+        </Style>
+
         <!--
             回放树行：地图 / 玩家 / 赛道 · 阶段 / 记录。
             必须是 HierarchicalDataTemplate：TreeViewItem 的子树只来自
@@ -91,6 +102,7 @@
                                         <ColumnDefinition Width="22"/>
                                         <ColumnDefinition Width="*"/>
                                         <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     <Border Grid.Column="0"
                                             Width="14" Height="14"
@@ -111,13 +123,17 @@
                                                  VerticalAlignment="Center"/>
                                     <ui:TextBlock Grid.Column="2"
                                                   MinWidth="112"
+                                                  VerticalAlignment="Center"
                                                   FontTypography="Caption">
                                         <ui:TextBlock.Inlines>
-                                            <Run Text="{Binding Label}"/>
+                                            <Run Text="{Binding Label, Mode=OneWay}"/>
                                             <Run Text=" · "/>
-                                            <Run Text="{Binding Value}"/>
+                                            <Run Text="{Binding Value, Mode=OneWay}"/>
                                         </ui:TextBlock.Inlines>
                                     </ui:TextBlock>
+                                    <ui:Button Grid.Column="3"
+                                               Icon="{ui:SymbolIcon FolderOpen24}"
+                                               Style="{StaticResource NodeClipButtonStyle}"/>
                                 </Grid>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
@@ -129,7 +145,12 @@
         <!-- 节点进度行：语义色徽标 + 文案 -->
         <DataTemplate x:Key="TaskNodeTemplate" DataType="{x:Type vm:TaskNodeItem}">
             <Grid Margin="0,0,0,4">
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal">
                     <ui:InfoBadge Severity="{Binding Severity}"
                                   VerticalAlignment="Center"
                                   CornerRadius="4"/>
@@ -138,12 +159,15 @@
                                   FontTypography="Body"
                                   Text="{Binding Label}"/>
                 </StackPanel>
-                <ui:TextBlock HorizontalAlignment="Right"
+                <ui:TextBlock Grid.Column="1"
                               VerticalAlignment="Center"
                               FontFamily="JetBrains Mono, Consolas, monospace"
                               FontTypography="Caption"
                               Text="{Binding Value}"
                               Foreground="{Binding State, Converter={StaticResource StateBrush}, ConverterParameter=text}"/>
+                <ui:Button Grid.Column="2"
+                           Icon="{ui:SymbolIcon FolderOpen24}"
+                           Style="{StaticResource NodeClipButtonStyle}"/>
             </Grid>
         </DataTemplate>
 

@@ -47,6 +47,18 @@ dotnet run --project src\Mmod.App\Mmod.App.csproj -c Release
 
 冒烟：`dotnet run --project src\Mmod.SmokeTest\Mmod.SmokeTest.csproj -c Release`
 
+### 隐藏顶部回放玻璃条（保留其他 HUD）
+
+游戏的观战栏通过独立的 `HudBlur` 区域绘制模糊背景，HUD 定制器中的隐藏或透明设置可能留下这层背景。需要始终隐藏顶部观战/回放栏、同时保留速度等其他 HUD 时，关闭游戏后执行：
+
+```powershell
+./scripts/hide-replay-bar.ps1 -GameRoot 'E:\SteamLibrary\steamapps\common\Momentum Mod Playtest'
+```
+
+脚本从当前安装版本生成两份 custom 覆盖：在 `spectate.ts` 中折叠观战栏并移除动态模糊注册；在当前 `hud.xml` 中仅将 `HudBlur` 的 `blurrects="Spectator"` 改为空，并为观战栏设置折叠样式。只改脚本不足以消除布局静态注册的背景。不复用旧版本的 HUD 树，不修改游戏原文件或 HUD 配置。若存在 `_momentum` 持久副本，同时安装到该目录，避免重新生成内存盘链接时丢失补丁。全部源文件与 XML 解析均验证后才开始写入。源文件与旧覆盖（如有）备份到 `%LOCALAPPDATA%\MomentumModRepair`，并保存 SHA256 回执。安装不会热重载运行中的 HUD；等待当前录制结束再重启游戏。该覆盖不依赖任务冻结的隐藏 HUD 开关。游戏更新后须再次运行以基于新版重新生成，避免旧 custom 布局遮盖新版 HUD；若上游实现已变化则停止并报告，不猜测修改。恢复顶部栏时，将 `momentum` 和 `_momentum`（如存在）各自的 `custom\mmod-record-no-replay-bar\panorama\scripts\hud\spectate.ts` 和 `panorama\layout\hud\hud.xml` 改名追加 `.disabled`，然后重启游戏。
+
+2026-11-26 验收：最初的脚本覆盖以及补充持久副本安装均未完成修复。用户再次反馈后，确认两份脚本 SHA256 相同、游戏已重启，进一步发现布局中的静态模糊注册。新增布局修正后，经用户授权通过工具“立即停止”收尾，日志确认环境恢复且 RAM 目录无残余 TGA；游戏由工具收尾关闭后重新启动。真实播放 `surf_cyberwave` 阶段 1（`1795359366-s001-nrm-28.920.mtv`）和阶段 2（`1795361051-s002-nrm-31.635.mtv`），两次窗口截图均确认顶部玻璃条消失、底部速度数字保留，NetCon 确认 `cl_drawhud=1`。修复备份回执：`%LOCALAPPDATA%\MomentumModRepair\20261126-212714-224`。重复安装无新增写入，`git diff --check` 通过；未改测试、Native 或录制状态机，未提交。此次验证为真实回放画面，没有重新跑完整自动录制或验收新成片；原队列保持停止，不自动恢复。
+
 ## Bilibili 低码率优化工作流
 
 ```text
