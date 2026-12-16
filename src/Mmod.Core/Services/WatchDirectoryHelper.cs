@@ -31,8 +31,13 @@ public static class WatchDirectoryHelper
         settings.StartmoviePathPrefix = BuildWatchStartmoviePrefix(settings.RamDiskWatchDirectory, name, gameRoot);
     }
 
-    public static string BuildGameStartmovieCommand(string sequenceName) =>
-        $"startmovie {SanitizeSequenceName(sequenceName)} tga";
+    public static string BuildGameStartmovieCommand(string sequenceName, bool useCaptureSubfolder = false)
+    {
+        var sanitized = SanitizeSequenceName(sequenceName);
+        return useCaptureSubfolder
+            ? $"startmovie {MomentumDirectoryLinkService.CaptureSubfolderName}/{sanitized} tga"
+            : $"startmovie {sanitized} tga";
+    }
 
     public static string SanitizeSequenceName(string? name)
     {
@@ -57,9 +62,31 @@ public static class WatchDirectoryHelper
     private static string BuildWatchStartmoviePrefix(string watchDirectory, string sequenceName, string? gameRoot)
     {
         var dir = watchDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (UsesMomentumSubfolder(gameRoot, dir))
+        if (UsesCaptureSubfolder(gameRoot, dir))
+            dir = Path.Combine(dir, MomentumDirectoryLinkService.CaptureSubfolderName);
+        else if (UsesMomentumSubfolder(gameRoot, dir))
             dir = Path.Combine(dir, MomentumDirectoryLinkService.MomentumFolderName);
         return Path.Combine(dir, sequenceName + "_");
+    }
+
+    public static bool UsesCaptureSubfolder(string? gameRoot, string watchDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(gameRoot))
+        {
+            var fullRoot = Path.GetFullPath(gameRoot);
+            var momentumPath = Path.Combine(fullRoot, MomentumDirectoryLinkService.MomentumFolderName);
+            var captureLink = Path.Combine(momentumPath, MomentumDirectoryLinkService.CaptureSubfolderName);
+            if (MomentumDirectoryLinkService.IsDirectoryJunction(captureLink))
+                return true;
+            if (MomentumDirectoryLinkService.IsDirectoryJunction(momentumPath))
+                return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(watchDirectory))
+            return false;
+
+        var ramCaptureDir = Path.Combine(watchDirectory, MomentumDirectoryLinkService.CaptureSubfolderName);
+        return Directory.Exists(ramCaptureDir);
     }
 
     private static bool UsesMomentumSubfolder(string? gameRoot, string watchDirectory)
@@ -78,13 +105,14 @@ public static class WatchDirectoryHelper
     public static string FormatDerivedPathsSummary(UserSettings settings, string? gameRoot = null)
     {
         EnsureDerivedPaths(settings, gameRoot);
-        var gameCmd = BuildGameStartmovieCommand(settings.MovieSequenceName);
+        var useSubfolder = UsesCaptureSubfolder(gameRoot ?? settings.GameRootPath, settings.RamDiskWatchDirectory ?? string.Empty);
+        var gameCmd = BuildGameStartmovieCommand(settings.MovieSequenceName, useSubfolder);
         return $"游戏内：{gameCmd}\n监视目录：{ResolveEffectiveWatchDirectory(settings, gameRoot)}\n文件前缀：{settings.StartmoviePathPrefix}";
     }
 
     /// <summary>
-    /// TGA 实际落在游戏工作目录（junction 后为 RAM 盘下的 momentum），
-    /// 与设置里的盘符根目录可能不同。
+    /// TGA 实际落在内存盘捕获目录（新版轻量链接为 RAM 盘下的 mmod_tga；
+    /// 兼容旧版整目录链接为 RAM 盘下的 momentum）。
     /// </summary>
     public static string ResolveEffectiveWatchDirectory(UserSettings settings, string? gameRoot = null)
     {

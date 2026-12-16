@@ -7,7 +7,7 @@
 
 struct GpuBlendContext;
 
-GpuBlendContext* GpuBlendCreate(int width, int height, int blend_frames);
+GpuBlendContext* GpuBlendCreate(int width, int height, bool svr_linear);
 void GpuBlendDestroy(GpuBlendContext* ctx);
 bool GpuBlendResetWindow(GpuBlendContext* ctx);
 bool GpuBlendAccumulate(GpuBlendContext* ctx, const uint8_t* bgra, int stride, float weight);

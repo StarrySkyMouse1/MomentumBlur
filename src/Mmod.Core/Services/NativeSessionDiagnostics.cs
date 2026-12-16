@@ -7,9 +7,12 @@ public static class NativeSessionDiagnostics
 {
     public static string Describe(UserSettings settings, int width, int height, int blend, int outputFps)
     {
-        var mode = settings.MotionBlurWeightMode == MotionBlurWeightMode.ShutterAngle
-            ? $"Shutter {settings.ShutterAngle:0}°"
-            : $"Legacy Exposure {settings.Exposure:0.##}";
+        var mode = settings.MotionBlurWeightMode switch
+        {
+            MotionBlurWeightMode.SvrExposure => $"SVR Exposure {settings.Exposure:0.####}",
+            MotionBlurWeightMode.ShutterAngle => $"Shutter {settings.ShutterAngle:0}°",
+            _ => $"Legacy Exposure {settings.Exposure:0.##}",
+        };
         var enabledEffects = settings.VideoProcessing?.Modules
             .Where(m => m.Enabled)
             .Select(m => m.Id)

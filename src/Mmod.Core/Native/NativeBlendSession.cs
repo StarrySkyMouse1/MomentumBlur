@@ -101,7 +101,22 @@ public sealed class NativeBlendSession : IDisposable
             ShutterAngle = (float)Math.Clamp(options.ShutterAngle, 180.0, 360.0),
         };
 
-        var handle = MmodNativeInterop.mmod_session_create(ref desc, out var error);
+        IntPtr handle;
+        int error;
+        try
+        {
+            handle = options.MotionBlurMode == MotionBlurWeightMode.SvrExposure
+                ? MmodNativeInterop.mmod_session_create_svr(ref desc, out error)
+                : MmodNativeInterop.mmod_session_create(ref desc, out error);
+        }
+        catch (Exception ex)
+        {
+            Marshal.FreeHGlobal(effectsPtr);
+            Marshal.FreeHGlobal(pathPtr);
+            if (ex is EntryPointNotFoundException && options.MotionBlurMode == MotionBlurWeightMode.SvrExposure)
+                throw new InvalidOperationException("Native DLL 不支持 SVR 曝光，请重新构建 Native。", ex);
+            throw;
+        }
         if (handle == IntPtr.Zero)
         {
             if (effectsPtr != IntPtr.Zero)

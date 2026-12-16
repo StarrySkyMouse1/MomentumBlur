@@ -3,6 +3,7 @@
 #include "frame_processing.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -49,6 +50,10 @@ struct MmodSession {
   int32_t target_bitrate = 0;  // >0 overrides auto estimation
   int32_t motion_blur_mode = MmodMotionBlur_LegacyGaussianExposure;
   float shutter_angle = 270.0f;
+  bool svr_linear = false;
+  float svr_phase = 0.0f;
+  float svr_phase_step = 0.0f;
+  std::array<float, 256> svr_linear_rgb{};
   FrameProcessingState* cpu_processing = nullptr;  // CPU fallback processing
   bool processing_effects_enabled = false;
   bool processing_cpu_fallback = false;
@@ -61,7 +66,59 @@ struct MmodSession {
   std::string last_error;
   LONGLONG sample_time = 0;
   LONGLONG sample_duration = 0;
+  bool com_initialized = false;
+  DWORD init_thread_id = 0;
+
+  ~MmodSession() {
+    writer.Reset();
+    if (gpu) {
+      GpuBlendDestroy(gpu);
+      gpu = nullptr;
+    }
+    if (cpu_processing) {
+      FrameProcessingDestroy(cpu_processing);
+      cpu_processing = nullptr;
+    }
+  }
 };
+
+namespace {
+
+struct ScopedComMf {
+  bool com_initialized = false;
+  bool mf_started = false;
+
+  bool Init() {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) {
+      com_initialized = true;
+    } else if (hr != RPC_E_CHANGED_MODE) {
+      return false;
+    }
+
+    hr = MFStartup(MF_VERSION);
+    if (FAILED(hr)) {
+      if (com_initialized) {
+        CoUninitialize();
+        com_initialized = false;
+      }
+      return false;
+    }
+    mf_started = true;
+    return true;
+  }
+
+  ~ScopedComMf() {
+    if (mf_started) {
+      MFShutdown();
+    }
+    if (com_initialized) {
+      CoUninitialize();
+    }
+  }
+};
+
+} // namespace
 
 static std::vector<float> BuildWeights(int blend_frames, float exposure) {
   std::vector<float> weights(static_cast<size_t>(std::max(1, blend_frames)), 1.0f);
@@ -121,9 +178,16 @@ static bool AccumulateFrame(MmodSession* session, const uint8_t* bgra, int32_t s
     for (int x = 0; x < width; ++x) {
       const size_t pi = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 3u;
       const size_t bi = static_cast<size_t>(x) * 4u;
-      session->accumulator[pi + 0] += static_cast<float>(row[bi + 2]) * weight;
-      session->accumulator[pi + 1] += static_cast<float>(row[bi + 1]) * weight;
-      session->accumulator[pi + 2] += static_cast<float>(row[bi + 0]) * weight;
+      if (session->svr_linear) {
+        const auto& linear = session->svr_linear_rgb;
+        session->accumulator[pi + 0] += linear[row[bi + 2]] * weight;
+        session->accumulator[pi + 1] += linear[row[bi + 1]] * weight;
+        session->accumulator[pi + 2] += linear[row[bi + 0]] * weight;
+      } else {
+        session->accumulator[pi + 0] += static_cast<float>(row[bi + 2]) * weight;
+        session->accumulator[pi + 1] += static_cast<float>(row[bi + 1]) * weight;
+        session->accumulator[pi + 2] += static_cast<float>(row[bi + 0]) * weight;
+      }
     }
   }
   return true;
@@ -137,6 +201,18 @@ static bool PackOutputBgra(MmodSession* session) {
   }
   const size_t pixels = static_cast<size_t>(session->width) * static_cast<size_t>(session->height);
   session->output_bgra.resize(pixels * 4u);
+  if (session->svr_linear) {
+    constexpr float inverse_gamma = 1.0f / 2.2f;
+    for (size_t i = 0; i < pixels; ++i) {
+      for (size_t channel = 0; channel < 3; ++channel) {
+        const float linear = std::clamp(session->accumulator[i * 3u + channel], 0.0f, 1.0f);
+        session->output_bgra[i * 4u + (2 - channel)] =
+            static_cast<uint8_t>(std::lround(std::pow(linear, inverse_gamma) * 255.0f));
+      }
+      session->output_bgra[i * 4u + 3] = 255;
+    }
+    return true;
+  }
   for (size_t i = 0; i < pixels; ++i) {
     const float r = std::clamp(session->accumulator[i * 3u + 0], 0.0f, 255.0f);
     const float g = std::clamp(session->accumulator[i * 3u + 1], 0.0f, 255.0f);
@@ -349,12 +425,35 @@ static int32_t InitSessionFromDesc(MmodSession* session, const MmodSessionDesc* 
         return e.enabled && e.effect_type != MmodEffect_None;
       });
 
-  session->weights = session->motion_blur_mode == MmodMotionBlur_ShutterAngle
-      ? BuildShutterWeights(session->blend_frames, session->shutter_angle)
-      : BuildWeights(session->blend_frames, session->exposure);
+  switch (session->motion_blur_mode) {
+    case MmodMotionBlur_SvrExposure:
+      if (session->processing_effects_enabled || !std::isfinite(session->exposure) ||
+          session->exposure < 0.0f || session->exposure > 1.0f) {
+        return MmodError_InvalidArg;
+      }
+      session->svr_linear = session->blend_frames > 1 && session->exposure > 0.0f;
+      if (session->svr_linear) {
+        const float fps = static_cast<float>(session->output_fps);
+        session->svr_phase_step = (1.0f / (fps * session->blend_frames)) / (1.0f / fps);
+        for (size_t i = 0; i < session->svr_linear_rgb.size(); ++i) {
+          session->svr_linear_rgb[i] = std::pow(static_cast<float>(i) / 255.0f, 2.2f);
+        }
+      } else {
+        // At zero exposure use a single instantaneous sample at the end.
+        session->weights.assign(static_cast<size_t>(session->blend_frames), 0.0f);
+        session->weights.back() = 1.0f;
+      }
+      break;
+    case MmodMotionBlur_ShutterAngle:
+      session->weights = BuildShutterWeights(session->blend_frames, session->shutter_angle);
+      break;
+    default:
+      session->weights = BuildWeights(session->blend_frames, session->exposure);
+      break;
+  }
   session->accumulator.assign(static_cast<size_t>(session->width) * static_cast<size_t>(session->height) * 3u, 0.0f);
 
-  session->gpu = GpuBlendCreate(session->width, session->height, session->blend_frames);
+  session->gpu = GpuBlendCreate(session->width, session->height, session->svr_linear);
   session->use_gpu = session->gpu != nullptr;
 
   if (session->processing_effects_enabled) {
@@ -406,50 +505,107 @@ extern "C" MMOD_API MmodSession* mmod_session_create(const MmodSessionDesc* desc
   }
 
   auto session = std::make_unique<MmodSession>();
+  session->com_initialized = need_uninit;
+  session->init_thread_id = GetCurrentThreadId();
   const int32_t init_error = InitSessionFromDesc(session.get(), desc);
   if (init_error != MmodError_Ok) {
-    if (need_uninit) CoUninitialize();
+    session.reset();
     MFShutdown();
+    if (need_uninit) CoUninitialize();
     if (out_error) *out_error = init_error;
     return nullptr;
   }
 
-  (void)need_uninit;
   return session.release();
+}
+
+extern "C" MMOD_API MmodSession* mmod_session_create_svr(const MmodSessionDesc* desc, int32_t* out_error) {
+  if (!desc) return mmod_session_create(nullptr, out_error);
+  MmodSessionDesc svr_desc = *desc;
+  svr_desc.motion_blur_mode = MmodMotionBlur_SvrExposure;
+  return mmod_session_create(&svr_desc, out_error);
+}
+
+static bool ResetBlendWindow(MmodSession* session) {
+  if (ClearAccumulator(session)) return true;
+  session->last_error = GpuBlendGetLastError(session->gpu);
+  session->fault = MmodError_SubmitFailed;
+  return false;
+}
+
+static bool SubmitWeightedFrame(MmodSession* session, const uint8_t* bgra, int32_t stride,
+                                float weight, int32_t input_frame) {
+  if (AccumulateFrame(session, bgra, stride, weight)) return true;
+  session->last_error = "inputFrame=" + std::to_string(input_frame) +
+      " blendOffset=" + std::to_string(input_frame % session->blend_frames) +
+      " " + GpuBlendGetLastError(session->gpu);
+  session->fault = MmodError_SubmitFailed;
+  return false;
+}
+
+static int32_t WriteSubmittedFrame(MmodSession* session) {
+  const HRESULT hr = WriteOutputFrame(session);
+  if (SUCCEEDED(hr)) return MmodError_Ok;
+  session->last_error = "WriteOutputFrame outputFrame=" + std::to_string(session->frames_output) +
+      " submitted=" + std::to_string(session->frames_submitted) +
+      " HRESULT=" + std::to_string(static_cast<uint32_t>(hr));
+  if (session->gpu) session->last_error += std::string(" ") + GpuBlendGetLastError(session->gpu);
+  return session->fault = session->processing_effects_enabled ? MmodError_ProcessingFailed : MmodError_EncodeFailed;
+}
+
+/* SVR mosample: integrate the final Exposure fraction of each output period.
+   A source frame that crosses a period boundary can contribute to both periods. */
+static int32_t SubmitSvrFrame(MmodSession* session, const uint8_t* bgra, int32_t stride) {
+  constexpr float min_weight = 1.0f / 255.0f;
+  const int32_t input_frame = session->frames_submitted;
+  if (input_frame == 0 && !ResetBlendWindow(session)) return session->fault;
+
+  const float old_phase = session->svr_phase;
+  const float new_phase = old_phase + session->svr_phase_step;
+  const float start = 1.0f - session->exposure;
+  const float exposure_scale = 1.0f / session->exposure;
+  const float overlap = std::min(new_phase, 1.0f) - std::max(start, old_phase);
+  const float weight = overlap > 0.0f ? overlap * exposure_scale : 0.0f;
+  if (weight >= min_weight && !SubmitWeightedFrame(session, bgra, stride, weight, input_frame)) {
+    return session->fault;
+  }
+
+  ++session->frames_submitted;
+  session->svr_phase = new_phase;
+  if (new_phase < 1.0f) return MmodError_Ok;
+
+  if (WriteSubmittedFrame(session) != MmodError_Ok || !ResetBlendWindow(session)) {
+    return session->fault;
+  }
+  session->svr_phase -= 1.0f;
+  const float remainder = session->svr_phase;
+  if (remainder > min_weight && remainder > start) {
+    const float carry = (remainder - start) * exposure_scale;
+    if (carry >= min_weight && !SubmitWeightedFrame(session, bgra, stride, carry, input_frame)) {
+      return session->fault;
+    }
+  }
+  return MmodError_Ok;
 }
 
 extern "C" MMOD_API int32_t mmod_session_submit_bgra(MmodSession* session, const uint8_t* bgra, int32_t stride) {
   if (!session || !bgra || session->finished) return MmodError_InvalidArg;
   if (session->fault != MmodError_Ok) return session->fault;
   if (stride < session->width * 4) return MmodError_InvalidArg;
+  if (session->svr_linear) return SubmitSvrFrame(session, bgra, stride);
 
   const int index_in_window = session->frames_submitted % session->blend_frames;
-  if (index_in_window == 0) {
-    if (!ClearAccumulator(session)) {
-      session->last_error = GpuBlendGetLastError(session->gpu);
-      return session->fault = MmodError_SubmitFailed;
-    }
+  if (index_in_window == 0 && !ResetBlendWindow(session)) return session->fault;
+
+  const float weight = session->weights[static_cast<size_t>(index_in_window)];
+  if (session->motion_blur_mode != MmodMotionBlur_SvrExposure || weight > 0.0f) {
+    if (!SubmitWeightedFrame(session, bgra, stride, weight, session->frames_submitted)) return session->fault;
   }
 
-  if (!AccumulateFrame(session, bgra, stride, session->weights[static_cast<size_t>(index_in_window)])) {
-    session->last_error = "inputFrame=" + std::to_string(session->frames_submitted) +
-        " blendOffset=" + std::to_string(index_in_window) + " " + GpuBlendGetLastError(session->gpu);
-    return session->fault = MmodError_SubmitFailed;
-  }
-  session->frames_submitted += 1;
-
-  if ((session->frames_submitted % session->blend_frames) == 0) {
-    const HRESULT hr = WriteOutputFrame(session);
-    if (FAILED(hr)) {
-      session->last_error = "WriteOutputFrame outputFrame=" + std::to_string(session->frames_output) +
-          " submitted=" + std::to_string(session->frames_submitted) +
-          " HRESULT=" + std::to_string(static_cast<uint32_t>(hr));
-      if (session->gpu) session->last_error += std::string(" ") + GpuBlendGetLastError(session->gpu);
-      return session->fault = session->processing_effects_enabled ? MmodError_ProcessingFailed : MmodError_EncodeFailed;
-    }
-  }
-
-  return MmodError_Ok;
+  ++session->frames_submitted;
+  return session->frames_submitted % session->blend_frames == 0
+      ? WriteSubmittedFrame(session)
+      : MmodError_Ok;
 }
 
 extern "C" MMOD_API int32_t mmod_session_finish(MmodSession* session) {
@@ -458,7 +614,7 @@ extern "C" MMOD_API int32_t mmod_session_finish(MmodSession* session) {
   if (session->fault != MmodError_Ok) return session->fault;
   session->finished = true;
 
-  // Flush partial window by re-using last weights proportionally if needed: drop remainder.
+  // Finalize completed output frames and discard any unfinished exposure.
   if (session->writer_ready && session->writer) {
     const HRESULT hr = session->writer->Finalize();
     session->writer.Reset();
@@ -480,19 +636,13 @@ extern "C" MMOD_API const char* mmod_session_get_last_error(MmodSession* session
 
 extern "C" MMOD_API void mmod_session_destroy(MmodSession* session) {
   if (!session) return;
-  if (session->writer) {
-    session->writer.Reset();
-  }
-  if (session->gpu) {
-    GpuBlendDestroy(session->gpu);
-    session->gpu = nullptr;
-  }
-  if (session->cpu_processing) {
-    FrameProcessingDestroy(session->cpu_processing);
-    session->cpu_processing = nullptr;
-  }
+  const bool should_uninit_com =
+      session->com_initialized && session->init_thread_id == GetCurrentThreadId();
   delete session;
   MFShutdown();
+  if (should_uninit_com) {
+    CoUninitialize();
+  }
 }
 
 extern "C" MMOD_API int32_t mmod_session_get_processing_status(MmodSession* session, int32_t* out_effects_enabled, int32_t* out_using_cpu_fallback) {
@@ -589,11 +739,13 @@ extern "C" MMOD_API int32_t mmod_concat_video_files(const wchar_t* input_paths, 
     if (out_error) *out_error = MmodError_InvalidArg;
     return MmodError_InvalidArg;
   }
-  HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  if (FAILED(hr) && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) { if (out_error) *out_error = MmodError_ComFailed; return MmodError_ComFailed; }
-  hr = MFStartup(MF_VERSION);
-  if (FAILED(hr)) { if (out_error) *out_error = MmodError_ComFailed; return MmodError_ComFailed; }
+  ScopedComMf com_mf;
+  if (!com_mf.Init()) {
+    if (out_error) *out_error = MmodError_ComFailed;
+    return MmodError_ComFailed;
+  }
 
+  HRESULT hr = S_OK;
   ComPtr<IMFSinkWriter> writer;
   DWORD output_stream = 0;
   ComPtr<IMFMediaType> expected_type;
@@ -642,17 +794,18 @@ extern "C" MMOD_API int32_t mmod_concat_video_files(const wchar_t* input_paths, 
       if (FAILED(sample->GetSampleTime(&sample_time))) sample_time = timestamp;
       if (input_first < 0) input_first = sample_time;
       if (FAILED(sample->GetSampleDuration(&duration)) || duration <= 0) duration = 10'000'000LL / 60;
-      sample->SetSampleTime(output_time + (sample_time - input_first));
+      const LONGLONG adjusted_time = std::max<LONGLONG>(0, output_time + (sample_time - input_first));
+      sample->SetSampleTime(adjusted_time);
       sample->SetSampleDuration(duration);
       hr = writer->WriteSample(output_stream, sample.Get());
       if (FAILED(hr)) break;
-      last_end = output_time + (sample_time - input_first) + duration;
+      last_end = std::max(last_end, adjusted_time + duration);
     }
     if (FAILED(hr)) break;
     output_time = last_end;
   }
   if (SUCCEEDED(hr) && writer_started) hr = writer->Finalize();
-  writer.Reset(); expected_type.Reset(); MFShutdown();
+  writer.Reset(); expected_type.Reset();
   const int32_t result = SUCCEEDED(hr) && writer_started ? MmodError_Ok : MmodError_EncodeFailed;
   if (out_error) *out_error = result;
   return result;
@@ -707,22 +860,15 @@ extern "C" MMOD_API int32_t mmod_process_video_file(
     return MmodError_InvalidArg;
   }
 
-  HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  if (FAILED(hr) && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) {
-    if (out_error) *out_error = MmodError_ComFailed;
-    return MmodError_ComFailed;
-  }
-
-  hr = MFStartup(MF_VERSION);
-  if (FAILED(hr)) {
+  ScopedComMf com_mf;
+  if (!com_mf.Init()) {
     if (out_error) *out_error = MmodError_ComFailed;
     return MmodError_ComFailed;
   }
 
   ComPtr<IMFAttributes> attrs;
-  hr = MFCreateAttributes(&attrs, 2);
+  HRESULT hr = MFCreateAttributes(&attrs, 2);
   if (FAILED(hr)) {
-    MFShutdown();
     if (out_error) *out_error = MmodError_ComFailed;
     return MmodError_ComFailed;
   }
@@ -732,7 +878,6 @@ extern "C" MMOD_API int32_t mmod_process_video_file(
   ComPtr<IMFSourceReader> reader;
   hr = MFCreateSourceReaderFromURL(input_path, attrs.Get(), &reader);
   if (FAILED(hr)) {
-    MFShutdown();
     if (out_error) *out_error = MmodError_DecodeFailed;
     return MmodError_DecodeFailed;
   }
@@ -752,7 +897,6 @@ extern "C" MMOD_API int32_t mmod_process_video_file(
     hr = ConfigureSourceReaderRgb32(reader.Get(), &width, &height);
   }
   if (FAILED(hr) || width == 0 || height == 0) {
-    MFShutdown();
     if (out_error) *out_error = MmodError_DecodeFailed;
     return MmodError_DecodeFailed;
   }
@@ -763,7 +907,6 @@ extern "C" MMOD_API int32_t mmod_process_video_file(
   auto session = std::make_unique<MmodSession>();
   const int32_t init_error = InitSessionFromDesc(session.get(), &local);
   if (init_error != MmodError_Ok) {
-    MFShutdown();
     if (out_error) *out_error = init_error;
     return init_error;
   }
@@ -801,7 +944,6 @@ extern "C" MMOD_API int32_t mmod_process_video_file(
         &timestamp,
         &sample);
     if (FAILED(hr)) {
-      mmod_session_destroy(session.release());
       if (out_error) *out_error = MmodError_DecodeFailed;
       return MmodError_DecodeFailed;
     }
@@ -818,7 +960,6 @@ extern "C" MMOD_API int32_t mmod_process_video_file(
     if (FAILED(hr)) {
       // Skipping one decoded sample shifts every later N-frame blend window.
       // Corrupt input is a failure, never a shorter "successful" output.
-      mmod_session_destroy(session.release());
       if (out_error) *out_error = MmodError_DecodeFailed;
       return MmodError_DecodeFailed;
     }
@@ -828,7 +969,6 @@ extern "C" MMOD_API int32_t mmod_process_video_file(
     DWORD cur_len = 0;
     hr = buffer->Lock(&data, &max_len, &cur_len);
     if (FAILED(hr)) {
-      mmod_session_destroy(session.release());
       if (out_error) *out_error = MmodError_DecodeFailed;
       return MmodError_DecodeFailed;
     }
@@ -847,7 +987,6 @@ extern "C" MMOD_API int32_t mmod_process_video_file(
 
       const int32_t submit = mmod_session_submit_bgra(session.get(), frame_bgra.data(), stride);
       if (submit != MmodError_Ok) {
-        mmod_session_destroy(session.release());
         if (out_error) *out_error = submit;
         return submit;
       }
@@ -856,14 +995,13 @@ extern "C" MMOD_API int32_t mmod_process_video_file(
       }
     } else {
       buffer->Unlock();
-      mmod_session_destroy(session.release());
       if (out_error) *out_error = MmodError_DecodeFailed;
       return MmodError_DecodeFailed;
     }
   }
 
   const int32_t finish = mmod_session_finish(session.get());
-  mmod_session_destroy(session.release());
+  session.reset();
   if (finish != MmodError_Ok) {
     if (out_error) *out_error = finish;
     return finish;

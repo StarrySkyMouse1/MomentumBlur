@@ -76,15 +76,30 @@ public sealed class CaptureCleanupCoordinator
         var watcherDrained = pipelineFinalized;
         if (!pipelineFinalized && pipeline is not null)
         {
-            try
+            if (reason is CleanupReason.Failed or CleanupReason.UserCanceled
+                && tgaQuiescent
+                && pipeline.FedCount == 0
+                && pipeline.Watcher.PendingCount == 0
+                && pipeline.Watcher.CandidateCount == 0
+                && !pipeline.Watcher.HasUnstableFiles)
             {
-                await pipeline.FinalizeAsync(_timeouts, cleanupToken);
+                // No frames were ever produced or encoded; freeze watcher and let DisposeAsync tear down cleanly.
+                pipeline.Watcher.Freeze();
                 pipelineFinalized = true;
                 watcherDrained = true;
             }
-            catch (Exception ex)
+            else
             {
-                secondary.Add($"pipeline finalize cleanup 异常：{ex.Message}");
+                try
+                {
+                    await pipeline.FinalizeAsync(_timeouts, cleanupToken);
+                    pipelineFinalized = true;
+                    watcherDrained = true;
+                }
+                catch (Exception ex)
+                {
+                    secondary.Add($"pipeline finalize cleanup 异常：{ex.Message}");
+                }
             }
         }
 
@@ -103,5 +118,80 @@ public sealed class CaptureCleanupCoordinator
             requiresRestart,
             cleanupState,
             secondary);
+    }
+
+    /// <summary>
+    /// Fast emergency abort cleanup when the RAM disk disappeared, the junction
+    /// broke, or TGA writes landed on physical disk I/O. Stops game writes
+    /// immediately (fast endmovie; kills owned process if needed) and skips
+    /// waiting on a vanished/unsafe watch directory so we never hang for 30s.
+    /// </summary>
+    public async Task<CaptureCleanupResult> EmergencyAbortCleanupAsync(
+        ICapturePipeline? pipeline,
+        MomentumProcessController? game,
+        CancellationToken cleanupToken)
+    {
+        var secondary = new List<string>();
+        var movieStopConfirmed = game is null || !game.IsGameRunning;
+
+        if (game is not null && game.IsGameRunning)
+        {
+            if (game.NetCon.IsConnected)
+            {
+                try
+                {
+                    using var fastEndCts = CancellationTokenSource.CreateLinkedTokenSource(cleanupToken);
+                    fastEndCts.CancelAfter(TimeSpan.FromSeconds(2));
+                    var fastTimeouts = new RecordingTimeoutPolicy
+                    {
+                        StopMovieTimeout = TimeSpan.FromSeconds(2),
+                    };
+                    var stop = await MomentumReplaySession.ExecuteEndMovieAsync(game.NetCon, fastTimeouts, null, fastEndCts.Token);
+                    movieStopConfirmed = stop is StopMovieResult.CommandAcked or StopMovieResult.KnownAlreadyStopped;
+                    if (!movieStopConfirmed)
+                        secondary.Add($"紧急中断 endmovie 未确认（{stop}）。");
+                }
+                catch (Exception ex)
+                {
+                    movieStopConfirmed = false;
+                    secondary.Add($"紧急中断 endmovie 异常：{ex.Message}");
+                }
+            }
+
+            // If we own the process and either endmovie wasn't confirmed or we're aborting
+            // due to RAM-disk/physical-IO violation, terminate the process immediately to
+            // guarantee zero further disk writes.
+            if (game.OwnsProcess && game.Process is { HasExited: false } proc)
+            {
+                try
+                {
+                    proc.Kill(entireProcessTree: true);
+                    movieStopConfirmed = true;
+                }
+                catch (Exception ex)
+                {
+                    secondary.Add($"紧急终止游戏进程失败：{ex.Message}");
+                }
+            }
+        }
+
+        if (pipeline is not null)
+        {
+            try { pipeline.Watcher.Freeze(); } catch { }
+        }
+
+        var cleanupState = game is not null && game.OwnsProcess
+            ? CaptureCleanupState.GameRestartRequired
+            : CaptureCleanupState.Dirty;
+
+        return new CaptureCleanupResult(
+            MovieStopConfirmed: movieStopConfirmed,
+            TgaQuiescent: false,
+            WatcherDrained: false,
+            PipelineFinalized: false,
+            GameStillHealthy: false,
+            RequiresGameRestart: true,
+            CleanupState: cleanupState,
+            SecondaryErrors: secondary);
     }
 }

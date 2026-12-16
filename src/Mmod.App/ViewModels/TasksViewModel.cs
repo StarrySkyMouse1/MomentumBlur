@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.IO;
 using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -25,8 +25,9 @@ public partial class TasksViewModel : ObservableObject
     public ObservableCollection<ReplayTreeNode> CatalogView { get; private set; } = [];
     public ObservableCollection<TaskListItem> Queue { get; } = [];
     public ObservableCollection<TaskListItem> History { get; } = [];
-    public ObservableCollection<TaskNodeItem> DetailNodes { get; } = [];
-    public ObservableCollection<TaskLogItem> DetailLogs { get; } = [];
+    /// <summary>回放记录页左侧「已选列表」：与右侧树的勾选双向同步。</summary>
+    public ObservableCollection<ReplayTreeNode> SelectedReplays { get; } = [];
+    private readonly HashSet<string> _expandedHistory = [];
     [ObservableProperty] private string statusText = "请刷新回放记录并勾选需要执行的记录。";
     /// <summary>
     /// 任务页常驻状态条（ui:InfoBar）的语义等级。
@@ -34,18 +35,12 @@ public partial class TasksViewModel : ObservableObject
     /// </summary>
     [ObservableProperty] private Wpf.Ui.Controls.InfoBarSeverity statusSeverity = Wpf.Ui.Controls.InfoBarSeverity.Informational;
     [ObservableProperty] private TaskListItem? selectedTask;
-    [ObservableProperty] private string selectedTaskDetail = "选择任务后查看节点和日志。";
     [ObservableProperty] private string runtimeText = "当前没有正在录制的节点。";
 
     // ---- 设计稿呈现层 ----
     [ObservableProperty] private string catalogFilter = string.Empty;
     [ObservableProperty] private string catalogCountText = "可执行 0 · 旧版 0";
     [ObservableProperty] private string selectionCountText = "尚未勾选";
-    [ObservableProperty] private bool isQueueTabSelected = true;
-    [ObservableProperty] private string detailStateText = "未选择任务";
-    [ObservableProperty] private TaskPresentationState detailState = TaskPresentationState.Idle;
-    [ObservableProperty] private string frozenComposeText = "选择任务后显示冻结的合成参数。";
-    [ObservableProperty] private string frozenQualityText = string.Empty;
     [ObservableProperty] private int selectedTaskForegroundCaptureFpsLimit = ProjectConstants.DefaultForegroundCaptureFpsLimit;
     [ObservableProperty] private bool canEditSelectedTaskForegroundCaptureFpsLimit;
 
@@ -56,8 +51,6 @@ public partial class TasksViewModel : ObservableObject
     [ObservableProperty] private bool isQueueEmpty = true;
     /// <summary>历史为空。</summary>
     [ObservableProperty] private bool isHistoryEmpty = true;
-    /// <summary>未选择任务时详情页显示占位。</summary>
-    [ObservableProperty] private bool isDetailEmpty = true;
 
     // ---- 页签计数（画板 03「执行队列 ③」）----
     /// <summary>执行队列中的任务数，驱动页签徽标。</summary>
@@ -79,29 +72,19 @@ public partial class TasksViewModel : ObservableObject
     [ObservableProperty] private string currentVideoSpecText = "暂无待执行任务";
     [ObservableProperty] private string currentVideoSpecSubText = "创建任务后显示冻结的视频规格";
 
-    public bool IsHistoryTabSelected
+    [RelayCommand]
+    private void RemoveSelectedReplay(ReplayTreeNode? node)
     {
-        get => !IsQueueTabSelected;
-        set { if (value) IsQueueTabSelected = false; }
+        if (node is not null)
+            node.IsSelected = false;
     }
 
-    partial void OnIsQueueTabSelectedChanged(bool value) => OnPropertyChanged(nameof(IsHistoryTabSelected));
-
-    /// <summary>任务详情的状态徽标语义等级（ui:InfoBadge 的 Severity）。</summary>
-    public Wpf.Ui.Controls.InfoBadgeSeverity DetailSeverity => DetailState switch
+    [RelayCommand]
+    private void ClearSelectedReplays()
     {
-        TaskPresentationState.Running => Wpf.Ui.Controls.InfoBadgeSeverity.Attention,
-        TaskPresentationState.Paused => Wpf.Ui.Controls.InfoBadgeSeverity.Caution,
-        TaskPresentationState.Success => Wpf.Ui.Controls.InfoBadgeSeverity.Success,
-        TaskPresentationState.Danger => Wpf.Ui.Controls.InfoBadgeSeverity.Critical,
-        TaskPresentationState.Consuming => Wpf.Ui.Controls.InfoBadgeSeverity.Success,
-        _ => Wpf.Ui.Controls.InfoBadgeSeverity.Informational,
-    };
-
-    partial void OnDetailStateChanged(TaskPresentationState value) => OnPropertyChanged(nameof(DetailSeverity));
-
-    [RelayCommand] private void ShowQueueTab() => IsQueueTabSelected = true;
-    [RelayCommand] private void ShowHistoryTab() => IsQueueTabSelected = false;
+        foreach (var node in SelectedReplays.ToArray())
+            node.IsSelected = false;
+    }
 
     partial void OnCatalogFilterChanged(string value)
     {
@@ -195,10 +178,16 @@ public partial class TasksViewModel : ObservableObject
         };
         _runnerUiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         _runnerUiTimer.Tick += (_, _) => UpdateRunnerProjection();
-        _runner.Changed += () => System.Windows.Application.Current.Dispatcher.BeginInvoke(() =>
+        _runner.Changed += () => System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
         {
             if (!_runnerUiTimer.IsEnabled)
                 _runnerUiTimer.Start();
+        });
+        _runner.CriticalAlert += (title, message) => System.Windows.Application.Current?.Dispatcher.BeginInvoke(async () =>
+        {
+            _ = _settings.RefreshReadinessAsync();
+            SetStatus($"{title}：{message}", Wpf.Ui.Controls.InfoBarSeverity.Error);
+            await Services.DialogServiceLocator.Current.ShowInfoAsync(title, message);
         });
         ReloadTasks();
         UpdateRemainingEstimate();
@@ -273,8 +262,13 @@ public partial class TasksViewModel : ObservableObject
 
     private void UpdateSelectionCount()
     {
-        var selected = Catalog.SelectMany(Flatten).Count(x => x.Record is not null && x.IsSelected);
-        SelectionCountText = selected == 0 ? "尚未勾选" : $"已选 {selected} 条";
+        var selected = Catalog.SelectMany(Flatten)
+            .Where(x => x.Record is not null && x.IsSelected)
+            .ToList();
+        SelectedReplays.Clear();
+        foreach (var node in selected)
+            SelectedReplays.Add(node);
+        SelectionCountText = selected.Count == 0 ? "尚未勾选" : $"已选 {selected.Count} 条";
     }
 
     /// <summary>
@@ -320,6 +314,13 @@ public partial class TasksViewModel : ObservableObject
     {
         try
         {
+            var readiness = await _settings.RefreshReadinessAsync();
+            if (!readiness.IsReady)
+            {
+                SetStatus(readiness.SummaryText, Wpf.Ui.Controls.InfoBarSeverity.Error);
+                await Services.DialogServiceLocator.Current.ShowInfoAsync("创建任务失败：配置验证未通过", readiness.DialogMessage);
+                return;
+            }
             var settings = _settings.Snapshot();
             ValidateTaskSettings(settings);
             var selected = Catalog.SelectMany(Flatten).Where(x => x.Record is not null && x.IsSelected).Select(x => x.Record!).ToList();
@@ -328,10 +329,13 @@ public partial class TasksViewModel : ObservableObject
             if (incompatible is not null)
                 throw new InvalidOperationException($"回放与当前游戏不兼容：{Path.GetFileName(incompatible.FilePath)}（{incompatible.CompatibilityIssue}）。");
             var count = 0;
+            var usedOutputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var group in selected.GroupBy(x => new { x.MapName, x.PlayerName, x.TrackNumber }))
             {
                 var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-                var output = Path.Combine(settings.VideoOutputDirectory, Safe($"{group.Key.MapName}_{group.Key.PlayerName}_{stamp}.mp4"));
+                var trackSuffix = group.Key.TrackNumber <= 1 ? string.Empty : $"_b{group.Key.TrackNumber - 1}";
+                var baseName = Safe($"{group.Key.MapName}_{group.Key.PlayerName}{trackSuffix}_{stamp}");
+                var output = ResolveUniqueOutputPath(settings.VideoOutputDirectory, baseName, usedOutputs);
                 var nodes = group.OrderBy(x => x.StageNumber).Select((x, i) => new NewRenderNode(x.FilePath, x.StageNumber, i, x.RunTimeSeconds, x.TickCount)).ToList();
                 // 冻结配置：这里是全局设置写入任务的唯一时机。此后执行 / 暂停 / 恢复 /
                 // 中断重启都只从 render_tasks.settings_json 反序列化，绝不重新读取全局设置
@@ -348,17 +352,13 @@ public partial class TasksViewModel : ObservableObject
                     settings.HideHudInCfg,
                     ProjectConstants.FinalOutputFramerate,
                     settings.IntermediateTargetBitrate,
-                    settings.MotionBlurWeightMode,
-                    settings.ShutterAngle,
-                    settings.VideoProcessing?.Clone(),
+                    MotionBlurWeightMode.SvrExposure,
                     DiskSafetyFreePercent: settings.DiskSafetyFreePercent,
                     ForegroundCaptureFpsLimit: settings.ForegroundCaptureFpsLimit);
                 _repository.CreateTask(new NewRenderTask(group.Key.MapName, group.Key.PlayerName, group.Key.TrackNumber, output, snapshot, nodes));
                 count++;
             }
             ReloadTasks();
-            // 创建结果在「执行队列」页签里，切过去让用户直接看到
-            IsQueueTabSelected = true;
             SetStatus($"已创建 {count} 个任务并追加到队列。", Wpf.Ui.Controls.InfoBarSeverity.Success);
         }
         catch (Exception ex)
@@ -373,21 +373,55 @@ public partial class TasksViewModel : ObservableObject
     [RelayCommand] private void ReloadTasks()
     {
         var selectedId = SelectedTask?.Record.Id;
-        Queue.Clear(); History.Clear();
+        Queue.Clear();
         var tasks = _repository.GetTasks();
         // One batched query for all node rows: the per-second projection reload
         // used to open one connection + query per task (N+1) on the UI thread.
         var nodesByTask = _repository.GetNodesForTasks(tasks.Select(x => x.Id));
+        var newHistory = new List<TaskListItem>();
         foreach (var task in tasks)
         {
             var item = new TaskListItem(task, nodesByTask[task.Id].ToList());
-            if (task.Status is RenderTaskStatus.Completed or RenderTaskStatus.Canceled or RenderTaskStatus.ClipsReadyNeedsManualMerge) History.Add(item); else Queue.Add(item);
+            if (task.Status is RenderTaskStatus.Completed or RenderTaskStatus.Canceled or RenderTaskStatus.ClipsReadyNeedsManualMerge) newHistory.Add(item); else Queue.Add(item);
+        }
+        newHistory = newHistory
+            .OrderByDescending(x => x.Record.FinishedAt ?? x.Record.StartedAt ?? x.Record.CreatedAt)
+            .ThenByDescending(x => x.Record.CreatedAt)
+            .ToList();
+
+        // 执行结果列表只在内容真正变化时重建，避免队列运行期间每秒刷新
+        // 导致已展开的抽屉被收起、日志滚动位置丢失。
+        var historyChanged = newHistory.Count != History.Count
+            || newHistory.Zip(History).Any(p => p.First.Record.Id != p.Second.Record.Id
+                || p.First.Record.Status != p.Second.Record.Status
+                || p.First.Record.ElapsedSeconds != p.Second.Record.ElapsedSeconds);
+        if (historyChanged)
+        {
+            History.Clear();
+            foreach (var item in newHistory)
+            {
+                if (TryBuildVideoSpec(item.Record, out var primary, out var secondary))
+                {
+                    item.FrozenPrimary = primary;
+                    item.FrozenSecondary = secondary;
+                }
+                else
+                {
+                    item.FrozenPrimary = "（快照不可解析）";
+                }
+                var expanded = _expandedHistory.Contains(item.Record.Id);
+                item.RestoreExpanded(expanded);
+                if (expanded)
+                    LoadHistoryLogs(item);
+                item.ExpandedChanged = OnHistoryExpandedChanged;
+                History.Add(item);
+            }
         }
         QueueCount = Queue.Count;
         IsQueueEmpty = Queue.Count == 0;
         IsHistoryEmpty = History.Count == 0;
         if (selectedId is not null)
-            SelectedTask = Queue.Concat(History).FirstOrDefault(x => x.Record.Id == selectedId);
+            SelectedTask = Queue.FirstOrDefault(x => x.Record.Id == selectedId);
         UpdateCurrentVideoSpec();
     }
 
@@ -397,6 +431,7 @@ public partial class TasksViewModel : ObservableObject
             or RenderTaskStatus.Running
             or RenderTaskStatus.Merging)
             ?? Queue.FirstOrDefault(x => x.Record.Status == RenderTaskStatus.Paused)
+            ?? Queue.FirstOrDefault(x => x.Record.Status == RenderTaskStatus.FailedNeedsAttention)
             ?? Queue.FirstOrDefault(x => x.Record.Status == RenderTaskStatus.Pending);
 
         if (task is null)
@@ -420,10 +455,77 @@ public partial class TasksViewModel : ObservableObject
     [RelayCommand]
     private async Task StartQueue()
     {
+        if (_runner.IsRunning)
+            return;
+
+        // 开始前强制验证：1) 当前全局设置与内存盘/链接状态；2) 待执行队列中各任务冻结快照的内存盘与链接边界。
+        var globalReport = await _settings.RefreshReadinessAsync();
+        if (!globalReport.IsReady)
+        {
+            SetStatus($"无法开始：{globalReport.SummaryText}", Wpf.Ui.Controls.InfoBarSeverity.Error);
+            await Services.DialogServiceLocator.Current.ShowInfoAsync(
+                "无法开始：配置验证未通过",
+                globalReport.DialogMessage);
+            return;
+        }
+
+        var taskValidationFailure = await Task.Run(ValidateRunnableTasksBeforeStart);
+        if (taskValidationFailure is not null)
+        {
+            SetStatus($"无法开始：{taskValidationFailure.SummaryText}", Wpf.Ui.Controls.InfoBarSeverity.Error);
+            await Services.DialogServiceLocator.Current.ShowInfoAsync(
+                "无法开始：任务安全验证未通过",
+                taskValidationFailure.DialogMessage);
+            return;
+        }
+
         _lastEtaConsumptionRate = 0;
         CanEditSelectedTaskForegroundCaptureFpsLimit = false;
         await _runner.StartAsync();
         SetStatus(_runner.Status);
+    }
+
+    private RecordingReadinessValidator.ReadinessReport? ValidateRunnableTasksBeforeStart()
+    {
+        var runnable = _repository.GetTasks(false)
+            .Where(x => x.Status is RenderTaskStatus.Pending or RenderTaskStatus.Paused or RenderTaskStatus.FailedNeedsAttention)
+            .OrderBy(x => x.QueuePosition)
+            .ToList();
+
+        foreach (var task in runnable)
+        {
+            var label = $"{task.MapName} · {task.PlayerName}";
+            RenderSettingsSnapshot snapshot;
+            try
+            {
+                snapshot = SettingsMigration.NormalizeSnapshot(
+                    System.Text.Json.JsonSerializer.Deserialize<RenderSettingsSnapshot>(task.SettingsJson)
+                    ?? throw new InvalidDataException("任务设置快照无效。"));
+            }
+            catch (Exception ex)
+            {
+                var issue = new RecordingReadinessValidator.ReadinessIssue(
+                    RecordingReadinessValidator.IssueCategory.WatchDirectory,
+                    $"任务「{label}」快照",
+                    "任务配置快照无法解析",
+                    ex.Message,
+                    IsUnset: false);
+                return new RecordingReadinessValidator.ReadinessReport(
+                    IsReady: false,
+                    BadgeText: "配置未通过",
+                    SummaryText: issue.Summary,
+                    ToolTipText: issue.Detail,
+                    DialogMessage: $"任务「{label}」的配置快照无法解析：{ex.Message}",
+                    Issues: [issue],
+                    VerifiedRamDiskDescription: null);
+            }
+
+            var report = RecordingReadinessValidator.ValidateTaskSnapshot(snapshot, label);
+            if (!report.IsReady)
+                return report;
+        }
+
+        return null;
     }
 
     [RelayCommand] private void PauseAfterNode() => _runner.PauseAfterCurrentNode();
@@ -468,28 +570,69 @@ public partial class TasksViewModel : ObservableObject
         }
     }
 
-    /// <summary>
-    /// 顶层模式切换的只读安全门：无人值守任务执行中时拒绝切换。
-    /// 只读取 <see cref="RenderTaskRunner"/> 既有运行态，不改动任务状态机、Attempt 或清理契约。
-    /// </summary>
-    public string? DescribeCaptureModeSwitchBlock()
-    {
-        if (_runner.IsRunning)
-            return "无人值守任务正在执行，请先「当前节点后暂停」或「立即停止」，并等待受控清理与收尾完成后"
-                 + "再切换工作模式。";
-
-        return null;
-    }
-
     [RelayCommand] private void MoveUp() => Move(-1);
     [RelayCommand] private void MoveDown() => Move(1);
     private void Move(int delta)
     {
         if (SelectedTask?.Record.Status != RenderTaskStatus.Pending) return;
-        var index = Queue.IndexOf(SelectedTask);
-        if (index < 0) return;
-        _repository.MovePendingTask(SelectedTask.Record.Id, index + delta);
+        var pending = Queue.Where(x => x.Record.Status == RenderTaskStatus.Pending).ToList();
+        var pendingIndex = pending.IndexOf(SelectedTask);
+        if (pendingIndex < 0) return;
+        _repository.MovePendingTask(SelectedTask.Record.Id, pendingIndex + delta);
         ReloadTasks();
+    }
+
+    private void OnHistoryExpandedChanged(TaskListItem item, bool expanded)
+    {
+        if (expanded)
+        {
+            _expandedHistory.Add(item.Record.Id);
+            LoadHistoryLogs(item);
+        }
+        else
+        {
+            _expandedHistory.Remove(item.Record.Id);
+        }
+    }
+
+    private void LoadHistoryLogs(TaskListItem item)
+    {
+        item.Logs.Clear();
+        foreach (var log in _repository.GetLogs(item.Record.Id, 40).TakeLast(40))
+            item.Logs.Add(new TaskLogItem($"{log.Timestamp.LocalDateTime:HH:mm:ss}  [{log.Level}] {log.Message}"));
+    }
+
+    [RelayCommand]
+    private void ToggleHistoryExpanded(TaskListItem? item)
+    {
+        if (item is not null)
+            item.IsExpanded = !item.IsExpanded;
+    }
+
+    [RelayCommand]
+    private void DeleteHistoryTask(TaskListItem? item)
+    {
+        if (item is null) return;
+        _repository.DeleteTaskRecord(item.Record.Id);
+        _expandedHistory.Remove(item.Record.Id);
+        ReloadTasks();
+        SetStatus($"已删除执行结果：{item.Title}");
+    }
+
+    [RelayCommand]
+    private void OpenHistoryOutput(TaskListItem? item)
+    {
+        if (item is null) return;
+        var output = item.Record.OutputPath;
+        if (File.Exists(output))
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                UseShellExecute = true,
+                ArgumentList = { "/select,", Path.GetFullPath(output) },
+            });
+        else
+            SetStatus($"输出文件不存在：{output}", Wpf.Ui.Controls.InfoBarSeverity.Warning);
     }
 
     [RelayCommand] private void DeleteTask()
@@ -508,60 +651,14 @@ public partial class TasksViewModel : ObservableObject
         SetStatus($"已删除任务：{title}");
     }
 
+
     partial void OnSelectedTaskChanged(TaskListItem? value)
     {
-        DetailNodes.Clear();
-        DetailLogs.Clear();
-
+        // 执行队列只负责待执行任务；这里仅同步所选任务的前台 TGA 生成速率上限编辑状态。
         if (value is null)
         {
-            SelectedTaskDetail = "选择任务后查看节点和日志。";
-            DetailStateText = "未选择任务";
-            DetailState = TaskPresentationState.Idle;
-            FrozenComposeText = "选择任务后显示冻结的合成参数。";
-            FrozenQualityText = string.Empty;
             CanEditSelectedTaskForegroundCaptureFpsLimit = false;
-            IsDetailEmpty = true;
             return;
-        }
-
-        IsDetailEmpty = false;
-
-        DetailState = value.State;
-        DetailStateText = value.StateLabel;
-        if (value.Record.Status == RenderTaskStatus.Pending) IsQueueTabSelected = true;
-
-        var nodes = _repository.GetNodes(value.Record.Id).ToList();
-        foreach (var node in nodes.OrderBy(x => x.Sequence))
-        {
-            var state = node.Status switch
-            {
-                RenderNodeStatus.Completed => TaskPresentationState.Success,
-                RenderNodeStatus.Recording or RenderNodeStatus.Synthesizing => TaskPresentationState.Running,
-                RenderNodeStatus.Failed => TaskPresentationState.Danger,
-                _ => TaskPresentationState.Idle,
-            };
-            var statusText = node.Status switch
-            {
-                RenderNodeStatus.Completed => $"已完成 {TimeSpan.FromSeconds(node.ElapsedSeconds):mm\\:ss\\.f}",
-                RenderNodeStatus.Recording => "录制中",
-                RenderNodeStatus.Synthesizing => "合成中",
-                RenderNodeStatus.Failed => "失败 · 等待手动继续",
-                RenderNodeStatus.Skipped => "已跳过",
-                _ => "待执行",
-            };
-            DetailNodes.Add(new TaskNodeItem(state, $"节点 {node.Sequence + 1} · 阶段 {node.StageNumber}", statusText));
-        }
-
-        foreach (var log in _repository.GetLogs(value.Record.Id, 20).TakeLast(20))
-            DetailLogs.Add(new TaskLogItem($"{log.Timestamp.LocalDateTime:HH:mm:ss}  [{log.Level}] {log.Message}"));
-
-        FrozenComposeText = "（快照不可解析）";
-        FrozenQualityText = string.Empty;
-        if (TryBuildVideoSpec(value.Record, out var primarySpec, out var secondarySpec))
-        {
-            FrozenComposeText = primarySpec;
-            FrozenQualityText = secondarySpec;
         }
 
         try
@@ -577,10 +674,6 @@ public partial class TasksViewModel : ObservableObject
         }
         CanEditSelectedTaskForegroundCaptureFpsLimit = !_runner.IsRunning &&
             value.Record.Status is RenderTaskStatus.Pending or RenderTaskStatus.Paused or RenderTaskStatus.FailedNeedsAttention;
-
-        var nodeLines = nodes.Select(x => $"节点 {x.Sequence + 1} / 阶段 {x.StageNumber}：{x.Status}\n{x.LastError}\n{x.ReplayPath}");
-        var logLines = _repository.GetLogs(value.Record.Id, 30).TakeLast(30).Select(x => $"{x.Timestamp.LocalDateTime:MM-dd HH:mm:ss} [{x.Level}] {x.Message}");
-        SelectedTaskDetail = string.Join("\n", nodeLines.Concat(["", "最近日志："]).Concat(logLines));
     }
 
     private static bool TryBuildVideoSpec(
@@ -597,9 +690,12 @@ public partial class TasksViewModel : ObservableObject
                 return false;
 
             var snapshot = SettingsMigration.NormalizeSnapshot(raw);
-            var blur = snapshot.MotionBlurMode == MotionBlurWeightMode.ShutterAngle
-                ? $"Shutter {snapshot.ShutterAngle:0}°"
-                : $"Legacy Exposure {snapshot.Exposure:0.##}";
+            var blur = snapshot.MotionBlurMode switch
+            {
+                MotionBlurWeightMode.SvrExposure => $"SVR 曝光 {snapshot.Exposure:0.##}",
+                MotionBlurWeightMode.ShutterAngle => $"Shutter {snapshot.ShutterAngle:0}°",
+                _ => $"Legacy Exposure {snapshot.Exposure:0.##}",
+            };
             var legacyShortBitrate = raw.TargetBitrate is > 0 and <= 120;
             var bitrate = legacyShortBitrate && task.Status is RenderTaskStatus.Completed or RenderTaskStatus.ClipsReadyNeedsManualMerge
                 ? $"旧值 {raw.TargetBitrate} bps（本文件按编码器最低码率生成）"
@@ -621,11 +717,70 @@ public partial class TasksViewModel : ObservableObject
         }
     }
 
-    [RelayCommand] private void OpenOutput()
+    [RelayCommand]
+    private void OpenOutput()
     {
         if (SelectedTask is null) return;
-        var path = File.Exists(SelectedTask.Record.OutputPath) ? SelectedTask.Record.OutputPath : Path.GetDirectoryName(SelectedTask.Record.OutputPath);
-        if (!string.IsNullOrWhiteSpace(path) && (File.Exists(path) || Directory.Exists(path))) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{SelectedTask.Record.OutputPath}\"") { UseShellExecute = true });
+        var output = SelectedTask.Record.OutputPath;
+        try
+        {
+            if (File.Exists(output))
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    UseShellExecute = true,
+                    ArgumentList = { "/select,", Path.GetFullPath(output) },
+                });
+                return;
+            }
+
+            var folder = Path.GetDirectoryName(output);
+            if (!string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder))
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    UseShellExecute = true,
+                    ArgumentList = { Path.GetFullPath(folder) },
+                });
+            }
+            else
+            {
+                SetStatus($"输出文件或目录不存在：{output}", Wpf.Ui.Controls.InfoBarSeverity.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"打开输出位置失败：{ex.Message}", Wpf.Ui.Controls.InfoBarSeverity.Error);
+        }
+    }
+
+    [RelayCommand]
+    private async Task OpenNodeClipAsync(TaskNodeItem? item)
+    {
+        if (item?.CompletedClipPath is not { } path)
+            return;
+
+        if (!File.Exists(path))
+        {
+            await Services.DialogServiceLocator.Current.ShowInfoAsync("片段文件不可用", $"找不到已完成的片段：\n{path}");
+            return;
+        }
+
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                UseShellExecute = true,
+                ArgumentList = { "/select,", Path.GetFullPath(path) },
+            });
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            await Services.DialogServiceLocator.Current.ShowInfoAsync("无法打开资源管理器", ex.Message);
+        }
     }
 
     [RelayCommand]
@@ -639,7 +794,44 @@ public partial class TasksViewModel : ObservableObject
             closeButtonText: "取消",
             danger: true);
         if (!confirmed) return;
-        File.Delete(SelectedTask.Record.OutputPath); SetStatus("最终输出文件已删除。");
+        try
+        {
+            File.Delete(SelectedTask.Record.OutputPath);
+            SetStatus("最终输出文件已删除。");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"删除最终输出文件失败：{ex.Message}", Wpf.Ui.Controls.InfoBarSeverity.Error);
+            await Services.DialogServiceLocator.Current.ShowInfoAsync("删除输出失败", ex.Message);
+        }
+    }
+
+    public bool IsRunnerRunning => _runner.IsRunning;
+
+    public async Task ShutdownAsync()
+    {
+        _runnerUiTimer.Stop();
+        _catalogFilterTimer.Stop();
+        _catalogFilterCancellation?.Cancel();
+        if (_runner.IsRunning)
+        {
+            SetStatus("正在安全停止录制并恢复游戏环境…", Wpf.Ui.Controls.InfoBarSeverity.Warning);
+            await _runner.DisposeAsync();
+        }
+    }
+
+    private static string ResolveUniqueOutputPath(string directory, string baseName, HashSet<string> usedOutputs)
+    {
+        for (var suffix = 1; ; suffix++)
+        {
+            var fileName = suffix == 1 ? $"{baseName}.mp4" : $"{baseName}_{suffix}.mp4";
+            var candidate = Path.Combine(directory, fileName);
+            if (!usedOutputs.Contains(candidate) && !File.Exists(candidate))
+            {
+                usedOutputs.Add(candidate);
+                return candidate;
+            }
+        }
     }
 
     private static IEnumerable<ReplayTreeNode> Flatten(ReplayTreeNode root) { yield return root; foreach (var child in root.Children.SelectMany(Flatten)) yield return child; }
@@ -647,7 +839,6 @@ public partial class TasksViewModel : ObservableObject
     private static string Safe(string name) => string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
     private static void ValidateTaskSettings(UserSettings s)
     {
-        if (s.CaptureMode != CaptureMode.Tga) throw new InvalidOperationException("任务仅在 TGA 模式下可用。");
         if (string.IsNullOrWhiteSpace(s.GameRootPath) || !Directory.Exists(s.GameRootPath)) throw new InvalidOperationException("游戏根目录不存在。");
         if (string.IsNullOrWhiteSpace(s.RamDiskWatchDirectory) || !Directory.Exists(s.RamDiskWatchDirectory)) throw new InvalidOperationException("TGA 监视目录未配置或不存在。");
         if (string.IsNullOrWhiteSpace(s.VideoOutputDirectory)) throw new InvalidOperationException("请配置成片输出目录。");
@@ -828,9 +1019,13 @@ public enum ReplayNodeLevel
     Record,
 }
 
-/// <summary>任务详情「节点进度」一行。</summary>
-public sealed record TaskNodeItem(TaskPresentationState State, string Label, string Value)
+/// <summary>队列和任务详情中的节点行。</summary>
+public sealed record TaskNodeItem(RenderNodeRecord Node, TaskPresentationState State, string Value)
 {
+    public string Label => $"节点 {Node.Sequence + 1} · 阶段 {Node.StageNumber}";
+    public string? CompletedClipPath => Node.Status == RenderNodeStatus.Completed ? Node.ClipPath : null;
+    public bool HasCompletedClip => !string.IsNullOrWhiteSpace(CompletedClipPath);
+
     /// <summary>节点徽标语义等级，直接绑定 ui:InfoBadge 的 Severity。</summary>
     public Wpf.Ui.Controls.InfoBadgeSeverity Severity => State switch
     {
@@ -858,6 +1053,10 @@ public partial class ReplayTreeNode : ObservableObject
     /// <summary>展开态。TreeViewItem 经 Header 双向绑定到这里。</summary>
     [ObservableProperty] private bool isExpanded;
     public bool IsRecord => Record is not null;
+    /// <summary>左侧「已选列表」主标题：地图 · 玩家。</summary>
+    public string SelectedTitle => Record is null ? Label : $"{Record.MapName} · {Record.PlayerName}";
+    /// <summary>左侧「已选列表」副标题：赛道/阶段 · 用时 · 录制时间。</summary>
+    public string SelectedSubtitle => SelectionGroup is null ? Label : $"{SelectionGroup.Label} · {Label}";
     public bool IsSelectable => Record?.IsCompatible == true;
     public string? DisabledReason => Record?.CompatibilityIssue;
     public ReplayNodeLevel Level => _level ?? (Record is not null
@@ -932,7 +1131,7 @@ public partial class ReplayTreeNode : ObservableObject
     public static event Action? SelectionChanged;
 }
 
-public sealed class TaskListItem
+public sealed class TaskListItem : ObservableObject
 {
     public TaskListItem(RenderTaskRecord record, IReadOnlyList<RenderNodeRecord> nodes)
     {
@@ -944,6 +1143,37 @@ public sealed class TaskListItem
         (IsSupersamplingKnown, Supersampling) = ReadSupersampling(record.SettingsJson);
     }
 
+    // ---- 执行结果抽屉（默认收拢）----
+    public ObservableCollection<TaskLogItem> Logs { get; } = [];
+    public string FrozenPrimary { get; set; } = string.Empty;
+    public string FrozenSecondary { get; set; } = string.Empty;
+    public string OutputPath => Record.OutputPath;
+    public Action<TaskListItem, bool>? ExpandedChanged { get; set; }
+    private bool _isExpanded;
+    public bool IsExpanded
+    {
+        get => _isExpanded;
+        set
+        {
+            if (_isExpanded == value) return;
+            _isExpanded = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(ExpandIconName));
+            OnPropertyChanged(nameof(ExpandToolTip));
+            ExpandedChanged?.Invoke(this, value);
+        }
+    }
+    public string ExpandIconName => _isExpanded ? "ChevronUp24" : "ChevronDown24";
+    public string ExpandToolTip => _isExpanded ? "收起详情" : "展开详情";
+    /// <summary>重建列表时恢复展开态，不触发回调。</summary>
+    public void RestoreExpanded(bool value)
+    {
+        _isExpanded = value;
+        OnPropertyChanged(nameof(IsExpanded));
+        OnPropertyChanged(nameof(ExpandIconName));
+        OnPropertyChanged(nameof(ExpandToolTip));
+    }
+
     public RenderTaskRecord Record { get; }
     public IReadOnlyList<RenderNodeRecord> NodeRecords { get; }
     public IReadOnlyList<TaskNodeItem> Nodes { get; }
@@ -952,6 +1182,14 @@ public sealed class TaskListItem
     public int NodeCount => Nodes.Count;
     public string Title => $"{Record.MapName} · {Record.PlayerName}";
     public string Detail => $"{NodeCount} 个节点 · {Record.Status} · 耗时 {TimeSpan.FromSeconds(Record.ElapsedSeconds):hh\\:mm\\:ss}";
+    public string ResultDetail
+    {
+        get
+        {
+            var completedAt = (Record.FinishedAt ?? Record.StartedAt ?? Record.CreatedAt).LocalDateTime;
+            return $"{NodeCount} 个节点 · 耗时 {TimeSpan.FromSeconds(Record.ElapsedSeconds):hh\\:mm\\:ss} · {completedAt:yyyy-MM-dd HH:mm}";
+        }
+    }
 
     private static (bool Known, int Supersampling) ReadSupersampling(string settingsJson)
     {
@@ -1013,6 +1251,6 @@ public sealed class TaskListItem
             RenderNodeStatus.Skipped => "已跳过",
             _ => "等待中",
         };
-        return new TaskNodeItem(state, $"节点 {node.Sequence + 1} · 阶段 {node.StageNumber}", value);
+        return new TaskNodeItem(node, state, value);
     }
 }

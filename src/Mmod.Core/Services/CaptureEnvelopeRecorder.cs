@@ -44,9 +44,14 @@ public static class CaptureEnvelopeRecorder
         CancellationToken token,
         RecordingTimeoutPolicy? timeouts = null,
         Action<NodeExecutionStage>? onStage = null,
-        Action<DiskHealthSnapshot?, PerformanceSnapshot>? telemetry = null)
+        Action<DiskHealthSnapshot?, PerformanceSnapshot>? telemetry = null,
+        IRamDiskRuntimeGuard? ramDiskGuard = null)
     {
         timeouts ??= RecordingTimeoutPolicy.Default;
+        using var guardLinkedCts = ramDiskGuard is not null
+            ? CancellationTokenSource.CreateLinkedTokenSource(token, ramDiskGuard.EmergencyToken)
+            : null;
+        var effectiveToken = guardLinkedCts?.Token ?? token;
         var startedAt = DateTime.UtcNow;
         int? diagnosticSafeEnd = null;
         var lastDiagnosticAt = DateTime.MinValue;
@@ -102,7 +107,8 @@ public static class CaptureEnvelopeRecorder
         {
             // 1. Clean baseline: no active startmovie from a previous session.
             Stage(NodeExecutionStage.PreparingCaptureBaseline, "Begin", "开始录制 Envelope");
-            var baselineStop = await MomentumReplaySession.ExecuteEndMovieAsync(netCon, timeouts, phase, token);
+            ramDiskGuard?.VerifyNow();
+            var baselineStop = await MomentumReplaySession.ExecuteEndMovieAsync(netCon, timeouts, phase, effectiveToken);
             if (baselineStop is not StopMovieResult.CommandAcked and not StopMovieResult.KnownAlreadyStopped)
             {
                 throw new CaptureStopUnconfirmedException($"准备阶段 endmovie 未确认（{baselineStop}）。");
@@ -157,13 +163,25 @@ public static class CaptureEnvelopeRecorder
             }
 
             // 2. Start movie with the unique session prefix (strict, failure patterns).
+            // Final synchronous RAM-disk & junction proof immediately before startmovie opens any TGA file.
+            ramDiskGuard?.VerifyNow();
             Stage(NodeExecutionStage.StartingMovie, "StartMovie", "开始 startmovie");
             try
             {
-                await MomentumReplaySession.ExecuteStartMovieAsync(netCon, user.MovieSequenceName, timeouts, phase, token);
+                var useCaptureSubfolder = WatchDirectoryHelper.UsesCaptureSubfolder(
+                    user.GameRootPath,
+                    user.RamDiskWatchDirectory ?? string.Empty);
+                await MomentumReplaySession.ExecuteStartMovieAsync(
+                    netCon,
+                    user.MovieSequenceName,
+                    timeouts,
+                    phase,
+                    effectiveToken,
+                    useCaptureSubfolder);
             }
             catch (Exception ex) when (ex is TimeoutException or InvalidOperationException)
             {
+                ramDiskGuard?.ThrowIfViolated();
                 throw new RecordingStageException(RecordingFailureKind.CaptureStartFailed, ex.Message, ex);
             }
 
@@ -171,10 +189,11 @@ public static class CaptureEnvelopeRecorder
             Stage(NodeExecutionStage.WaitingCaptureReady, "WaitingCaptureReady", "等待 CaptureReady");
             try
             {
-                await pipeline.WaitUntilFedAsync(CaptureReadyMinFrames, timeouts.CaptureReadyTimeout, token);
+                await pipeline.WaitUntilFedAsync(CaptureReadyMinFrames, timeouts.CaptureReadyTimeout, effectiveToken);
             }
             catch (TimeoutException ex)
             {
+                ramDiskGuard?.ThrowIfViolated();
                 throw new RecordingStageException(RecordingFailureKind.CaptureStartFailed, ex.Message, ex);
             }
             phase?.Invoke($"WaitingCaptureReady：已确认 {pipeline.FedCount} 帧 TGA");
@@ -184,10 +203,11 @@ public static class CaptureEnvelopeRecorder
             Stage(NodeExecutionStage.StartingReplay, "StartingReplay", "发送 replay watch");
             try
             {
-                await MomentumReplaySession.StartWatchAsync(netCon, gameRelativeReplayPath, phase, token, timeouts);
+                await MomentumReplaySession.StartWatchAsync(netCon, gameRelativeReplayPath, phase, effectiveToken, timeouts);
             }
             catch (Exception ex) when (ex is TimeoutException or InvalidOperationException)
             {
+                ramDiskGuard?.ThrowIfViolated();
                 throw new RecordingStageException(RecordingFailureKind.ReplayRejected, ex.Message, ex);
             }
 
@@ -195,10 +215,11 @@ public static class CaptureEnvelopeRecorder
             Stage(NodeExecutionStage.WaitingPlaybackEvidence, "WaitingPlaybackEvidence", "等待播放证据");
             try
             {
-                await pipeline.WaitUntilActivityAsync(timeouts.PlaybackEvidenceTimeout, token);
+                await pipeline.WaitUntilActivityAsync(timeouts.PlaybackEvidenceTimeout, effectiveToken);
             }
             catch (TimeoutException ex)
             {
+                ramDiskGuard?.ThrowIfViolated();
                 throw new RecordingStageException(RecordingFailureKind.PlaybackEvidenceTimeout, ex.Message, ex);
             }
             var anchor = pipeline.ActivityAnchorFrame
@@ -225,8 +246,17 @@ public static class CaptureEnvelopeRecorder
             var lastDiskState = (DiskSafetyState?)null;
             DiskHealthSnapshot? pressureSnapshot = null;
             DiskHealthSnapshot? latestDiskSnapshot = null;
+            var waitSlotCount = 2 + (health is not null ? 1 : 0) + (ramDiskGuard is not null ? 1 : 0);
+            var waitTasks = new Task[waitSlotCount];
+            waitTasks[1] = pipeline.Completion;
+            var nextWaitSlot = 2;
+            if (health is not null)
+                waitTasks[nextWaitSlot++] = health.GameExitedTask;
+            if (ramDiskGuard is not null)
+                waitTasks[nextWaitSlot] = ramDiskGuard.ViolationTask;
             while (pipeline.FedCount < safeEnd)
             {
+                ramDiskGuard?.ThrowIfViolated();
                 token.ThrowIfCancellationRequested();
                 ThrowIfFaulted(pipeline);
 
@@ -304,12 +334,11 @@ public static class CaptureEnvelopeRecorder
                 telemetry?.Invoke(latestDiskSnapshot, pipeline.Performance);
                 if (DateTime.UtcNow - lastDiagnosticAt >= TimeSpan.FromSeconds(5))
                     Snapshot(pipeline.FedCount >= tailStart ? "TailHeartbeat" : "Heartbeat", latestDiskSnapshot);
-                await Task.WhenAny(
-                    Task.Delay(timeouts.ProgressSampleInterval, token),
-                    pipeline.Completion,
-                    health?.GameExitedTask ?? Task.CompletedTask);
-                // Immediate exit when the pipeline faulted or the game exited
-                // while we were sampling — do not wait for the next tick.
+                waitTasks[0] = Task.Delay(timeouts.ProgressSampleInterval, effectiveToken);
+                await Task.WhenAny(waitTasks);
+                // Immediate exit when the RAM disk guard tripped, pipeline faulted,
+                // or the game exited — do not wait for the next tick.
+                ramDiskGuard?.ThrowIfViolated();
                 ThrowIfFaulted(pipeline);
                 if (health?.GameExitedTask.IsCompleted == true)
                     throw new GameExitedException("录制中游戏进程退出。");
@@ -322,16 +351,17 @@ public static class CaptureEnvelopeRecorder
             if (pressureSnapshot is not null)
             {
                 Stage(NodeExecutionStage.DiskPressureRequested, "DiskPressureControlledStop", "磁盘压力受控收尾");
-                var pressureStop = await MomentumReplaySession.ExecuteEndMovieAsync(netCon, timeouts, phase, token);
+                var pressureStop = await MomentumReplaySession.ExecuteEndMovieAsync(netCon, timeouts, phase, effectiveToken);
                 if (pressureStop is not StopMovieResult.CommandAcked and not StopMovieResult.KnownAlreadyStopped)
                 {
+                    ramDiskGuard?.ThrowIfViolated();
                     if (pressureStop == StopMovieResult.NetConLost)
                         throw new CaptureStopUnconfirmedException("DiskPressure 受控收尾：endmovie NetCon 断开，无法确认停止。");
                     throw new CaptureStopUnconfirmedException($"DiskPressure 受控收尾：endmovie 未确认（{pressureStop}）。");
                 }
 
                 Stage(NodeExecutionStage.WaitingCaptureQuiescence, "DiskPressureQuiescence", "等待 TGA 物理静默");
-                await WaitForQuiescenceAsync(pipeline, timeouts, token);
+                await WaitForQuiescenceAsync(pipeline, timeouts, effectiveToken);
 
                 // FinalizeAsync performs freeze → drain → native Finish; advance
                 // the state machine through the same stages so no transition is
@@ -339,7 +369,7 @@ public static class CaptureEnvelopeRecorder
                 Stage(NodeExecutionStage.FreezingWatcher, "DiskPressureFreeze", "冻结 watcher");
                 Stage(NodeExecutionStage.DrainingFrames, "DiskPressureDrain", "排空已稳定帧");
                 Stage(NodeExecutionStage.FinalizingEncoder, "DiskPressureFinalize", "Native Finish");
-                var finalize = await pipeline.FinalizeAsync(timeouts, token);
+                var finalize = await pipeline.FinalizeAsync(timeouts, effectiveToken);
                 Snapshot("DiskPressureFinalized", health?.GetWatchDiskHealth(user.DiskSafetyFreePercent));
 
                 if (pipeline.ActivityAnchorFrame is null || !pipeline.HasVisualChange)
@@ -381,9 +411,10 @@ public static class CaptureEnvelopeRecorder
 
             // 7. Strict endmovie: only CommandAcked / KnownAlreadyStopped proceed.
             Stage(NodeExecutionStage.RequestingMovieStop, "EndMovie", "请求停止录制");
-            var stop = await MomentumReplaySession.ExecuteEndMovieAsync(netCon, timeouts, phase, token);
+            var stop = await MomentumReplaySession.ExecuteEndMovieAsync(netCon, timeouts, phase, effectiveToken);
             if (stop is not StopMovieResult.CommandAcked and not StopMovieResult.KnownAlreadyStopped)
             {
+                ramDiskGuard?.ThrowIfViolated();
                 if (stop == StopMovieResult.NetConLost)
                     throw new CaptureStopUnconfirmedException("endmovie：NetCon 已断开，无法确认停止。");
                 throw new CaptureStopUnconfirmedException($"endmovie 未确认（{stop}）。");
@@ -391,7 +422,7 @@ public static class CaptureEnvelopeRecorder
 
             // 8. Physical TGA quiescence: proof the writer actually stopped.
             Stage(NodeExecutionStage.WaitingCaptureQuiescence, "Quiescence", "等待 TGA 物理静默");
-            await WaitForQuiescenceAsync(pipeline, timeouts, token);
+            await WaitForQuiescenceAsync(pipeline, timeouts, effectiveToken);
 
             // 9. FinalizeAsync performs freeze → drain → native Finish. Keep
             // the persisted state machine aligned with those real boundaries;
@@ -400,7 +431,7 @@ public static class CaptureEnvelopeRecorder
             Stage(NodeExecutionStage.FreezingWatcher, "Freeze", "冻结 watcher");
             Stage(NodeExecutionStage.DrainingFrames, "Drain", "排空已稳定帧");
             Stage(NodeExecutionStage.FinalizingEncoder, "Finalize", "Native Finish");
-            var result = await pipeline.FinalizeAsync(timeouts, token);
+            var result = await pipeline.FinalizeAsync(timeouts, effectiveToken);
             Snapshot("Finalized", health?.GetWatchDiskHealth(user.DiskSafetyFreePercent));
 
             // 10. Playback evidence must have survived end-to-end.
@@ -415,11 +446,23 @@ public static class CaptureEnvelopeRecorder
         }
         catch (OperationCanceledException)
         {
+            if (ramDiskGuard?.Violation is { } violation)
+            {
+                Snapshot("RamDiskSafetyViolation");
+                Stage(NodeExecutionStage.CleaningUp, "RamDiskSafetyViolation", violation.Message, RecordingFailureKind.RamDiskSafetyViolation);
+                throw violation;
+            }
             Snapshot(token.IsCancellationRequested ? "UserCancellation" : "UnexpectedCancellation");
             throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            if (ramDiskGuard?.Violation is { } violation && ex is not RamDiskSafetyViolationException)
+            {
+                Snapshot("RamDiskSafetyViolation");
+                Stage(NodeExecutionStage.CleaningUp, "RamDiskSafetyViolation", violation.Message, RecordingFailureKind.RamDiskSafetyViolation);
+                throw violation;
+            }
             Stage(NodeExecutionStage.CleaningUp, "Failure", ex.Message, RecordingFailureClassifier.Classify(ex));
             throw;
         }

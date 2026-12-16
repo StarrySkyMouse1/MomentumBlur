@@ -86,6 +86,17 @@ public enum RecordingFailureKind
     UserCanceled = 16,
     Unknown = 17,
     DiskHealthUnavailable = 18,
+    RamDiskSafetyViolation = 19,
+}
+
+/// <summary>Specific cause of a runtime RAM-disk / physical-I/O safety abort.</summary>
+public enum RamDiskViolationKind
+{
+    None = 0,
+    RamDiskUnavailable = 1,
+    WatchDirectoryNotRamDisk = 2,
+    JunctionBrokenOrChanged = 3,
+    PhysicalDiskTgaWriteDetected = 4,
 }
 
 /// <summary>Result of the strict endmovie path. Only CommandAcked / KnownAlreadyStopped may continue.</summary>

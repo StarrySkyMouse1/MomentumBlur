@@ -15,7 +15,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
-    <AssemblyName>mmod_record_next</AssemblyName>
+    <AssemblyName>MomentumBlur</AssemblyName>
     <Product>Momentum 运动模糊合成</Product>
     <RootNamespace>Mmod.App</RootNamespace>
     <!-- Set SkipNativeBuild=true to skip cmake when iterating on C# only -->
@@ -26,7 +26,8 @@
     <Content Include="..\..\tools\ImDisk\**\*"
              Link="ImDisk\%(RecursiveDir)%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
+             CopyToPublishDirectory="PreserveNewest"
+             Condition="'$(PublishSingleFile)' != 'true'" />
   </ItemGroup>
 
   <PropertyGroup>
@@ -87,6 +88,19 @@
           DestinationFolder="$(TargetDir)"
           SkipUnchangedFiles="true"
           Condition="Exists('$(NativeDll)')" />
+  </Target>
+
+  <Target Name="IncludeNativeDllInPublish" AfterTargets="ComputeFilesToPublish" BeforeTargets="_ComputeFilesToBundle">
+    <Error Text="未找到 $(NativeDll)，发布包缺少原生库。"
+           Condition="!Exists('$(NativeDll)')" />
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(NativeDll)">
+        <RelativePath>mmod_native.dll</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <AssetType>native</AssetType>
+        <ExcludeFromSingleFile>false</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+    </ItemGroup>
   </Target>
 
 </Project>

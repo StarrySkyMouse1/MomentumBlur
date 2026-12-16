@@ -99,7 +99,7 @@ internal static class WindowsJunctionHelper
         if (substituteLength <= 0)
             return null;
 
-        var nameStart = ReparseHeaderSize + substituteOffset;
+        var nameStart = ReparseHeaderSize + MountPointHeaderSize + substituteOffset;
         if (nameStart + substituteLength > returned)
             return null;
 
@@ -155,8 +155,8 @@ internal static class WindowsJunctionHelper
         WriteUInt16(inBuffer, ref offset, (ushort)reparseDataLength);
         WriteUInt16(inBuffer, ref offset, 0);
         WriteUInt16(inBuffer, ref offset, 0);
+        WriteUInt16(inBuffer, ref offset, (ushort)(substituteBytes.Length - 2));
         WriteUInt16(inBuffer, ref offset, (ushort)substituteBytes.Length);
-        WriteUInt16(inBuffer, ref offset, (ushort)(MountPointHeaderSize + substituteBytes.Length));
         WriteUInt16(inBuffer, ref offset, 0);
 
         Buffer.BlockCopy(substituteBytes, 0, inBuffer, offset, substituteBytes.Length);

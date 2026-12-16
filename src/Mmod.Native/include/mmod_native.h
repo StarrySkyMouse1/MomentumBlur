@@ -27,7 +27,8 @@ enum MmodEncoderKind {
 /* Motion blur weight window mode. Legacy keeps historical Exposure semantics. */
 enum MmodMotionBlurMode {
   MmodMotionBlur_LegacyGaussianExposure = 0,
-  MmodMotionBlur_ShutterAngle = 1
+  MmodMotionBlur_ShutterAngle = 1,
+  MmodMotionBlur_SvrExposure = 2
 };
 
 /* Stable effect type ids. Must match NativeProcessingMapper.NativeEffectType in C#. */
@@ -91,6 +92,7 @@ typedef struct MmodSessionDesc {
 typedef void (*MmodProgressFn)(void* user, int32_t done, int32_t total);
 
 MMOD_API MmodSession* mmod_session_create(const MmodSessionDesc* desc, int32_t* out_error);
+MMOD_API MmodSession* mmod_session_create_svr(const MmodSessionDesc* desc, int32_t* out_error);
 MMOD_API int32_t mmod_session_submit_bgra(MmodSession* session, const uint8_t* bgra, int32_t stride);
 MMOD_API int32_t mmod_session_finish(MmodSession* session);
 MMOD_API void mmod_session_destroy(MmodSession* session);

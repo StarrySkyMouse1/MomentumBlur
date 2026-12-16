@@ -44,7 +44,6 @@ public sealed class NodeExecutionCoordinator
 {
     private ICapturePipeline? _activePipeline;
     private CaptureCleanupResult? _attemptCleanup;
-    private string? _privateLobbyGameSessionId;
     private string? _readyGameSessionId;
     private string? _readyMap;
     private string? _readyNodeId;
@@ -75,6 +74,7 @@ public sealed class NodeExecutionCoordinator
         // independent from the formal ClipPath and never overwrites it.
         var partialClip = Path.Combine(nodeDir, $"attempt_{attemptNumber}_{captureSession.CaptureSessionId[..6]}.partial.mp4");
 
+        var processController = ctx.Game as MomentumProcessController;
         var attempt = new RenderAttemptRecord(
             Id: attemptId,
             SessionId: captureSession.CaptureSessionId,
@@ -92,7 +92,7 @@ public sealed class NodeExecutionCoordinator
             CleanupState: CaptureCleanupState.NotRequired,
             GameProcessId: ctx.Game.ProcessId,
             GameProcessStartedUtc: ctx.Game.ProcessStartTimeUtc,
-            NetConPort: null,
+            NetConPort: processController?.ActiveNetConPort,
             ExpectedMap: ctx.Task.MapName,
             FedCount: 0,
             SubmittedFrameCount: 0,
@@ -125,14 +125,15 @@ public sealed class NodeExecutionCoordinator
         ctx.Log("Info", $"CaptureFrozenSettings {System.Text.Json.JsonSerializer.Serialize(ctx.Settings)}");
         ctx.Repository.CreateAttempt(attempt);
 
+        var ownsProcess = ctx.Game.OwnsProcess;
         ctx.Repository.SaveRunnerSession(new RunnerSessionRecord(
-            ProcessId: ctx.Game.ProcessId,
-            NetConPort: null,
-            NetConPassword: null,
+            ProcessId: ownsProcess ? ctx.Game.ProcessId : null,
+            NetConPort: ownsProcess ? processController?.ActiveNetConPort : null,
+            NetConPassword: ownsProcess ? processController?.ActiveNetConPassword : null,
             TaskId: taskId,
             NodeId: nodeId,
-            ExePath: ctx.Game.ExePath,
-            ProcessStartedAt: ctx.Game.ProcessStartTimeUtc,
+            ExePath: ownsProcess ? ctx.Game.ExePath : null,
+            ProcessStartedAt: ownsProcess ? ctx.Game.ProcessStartTimeUtc : null,
             GameSessionId: ctx.Game.GameSessionId,
             CaptureSessionId: captureSession.CaptureSessionId,
             SequencePrefix: captureSession.SequencePrefix,
@@ -150,13 +151,22 @@ public sealed class NodeExecutionCoordinator
             }
         }
 
+        var primaryErrorLogged = false;
+
         try
         {
             SetStage(NodeExecutionStage.Preflight);
-            var clip = await ExecuteAttemptAsync(ctx, attempt, captureSession, tempClip, SetStage, token);
+            var output = await ExecuteAttemptAsync(
+                ctx, captureSession, tempClip, SetStage, () => primaryErrorLogged = true, token);
+            attempt = attempt with
+            {
+                FedCount = output.SubmittedFrames,
+                SubmittedFrameCount = output.SubmittedFrames,
+                LastTgaIndex = output.LastFrameIndex,
+            };
             SetStage(NodeExecutionStage.Completed);
             ctx.Repository.CompleteAttempt(attemptId, attempt.FedCount, attempt.SubmittedFrameCount, attempt.LastTgaIndex);
-            return clip;
+            return output.ClipPath;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -169,7 +179,8 @@ public sealed class NodeExecutionCoordinator
         {
             lastKind = RecordingFailureClassifier.Classify(ex);
             lastError = ex.Message;
-            ctx.Log("Error", $"录制失败（{lastKind}）：{lastError}；自动重试已关闭，正在收尾。");
+            if (!primaryErrorLogged)
+                ctx.Log("Error", $"录制失败（{lastKind}）：{lastError}；自动重试已关闭，正在收尾。");
             ctx.Log(
                 "Error",
                 BuildAttemptFailureDiagnostics(
@@ -209,12 +220,14 @@ public sealed class NodeExecutionCoordinator
         }
     }
 
-    private async Task<string> ExecuteAttemptAsync(
+    private sealed record AttemptExecutionOutput(string ClipPath, long SubmittedFrames, int? LastFrameIndex);
+
+    private async Task<AttemptExecutionOutput> ExecuteAttemptAsync(
         NodeExecutionContext ctx,
-        RenderAttemptRecord attempt,
         CaptureSessionInfo captureSession,
         string tempClip,
         Action<NodeExecutionStage> setStage,
+        Action markPrimaryErrorLogged,
         CancellationToken token)
     {
         var timeouts = ctx.Timeouts;
@@ -228,14 +241,17 @@ public sealed class NodeExecutionCoordinator
         if (string.IsNullOrWhiteSpace(ctx.Settings.WatchDirectory) || !Directory.Exists(ctx.Settings.WatchDirectory))
             throw new RecordingStageException(RecordingFailureKind.InvalidInput, "TGA 监视目录不存在。");
 
-        // 严格闸门（每次 attempt 复检）：链接目录必须已创建且指向内存盘，且实际监视
-        // 目录必须是内存盘链接目标；未链接时立即失败，严禁直接在磁盘上进行录制。
+        // 严格闸门（每次 attempt 复检）：监视目录必须经内核确认为内存盘，链接目录必须
+        // 已创建且解析到同一内存盘内核路径；未通过时立即失败，严禁直接在磁盘上进行录制。
+        MomentumDirectoryLinkService.CaptureRamTargetProof ramProof;
         try
         {
             var attemptUser = RenderTaskRunner.ToUserSettingsForAttempt(ctx.Settings);
             var effectiveWatch = WatchDirectoryHelper.ResolveEffectiveWatchDirectory(attemptUser, attemptUser.GameRootPath);
-            MomentumDirectoryLinkService.EnsureCaptureTargetOnRam(
+            ramProof = MomentumDirectoryLinkService.VerifyCaptureLinkAndRamDisk(
                 ctx.Settings.GameRootPath, ctx.Settings.WatchDirectory, effectiveWatch);
+            ctx.Log("Info", $"RamDiskPreflightVerified Device={ramProof.ExpectedNtDevice} " +
+                $"NtPath={ramProof.ExpectedNtFinalPath} Link={ramProof.ActiveLinkPath} Driver={ramProof.RamDriverKind ?? "-"}");
         }
         catch (InvalidOperationException linkEx)
         {
@@ -258,210 +274,209 @@ public sealed class NodeExecutionCoordinator
         if (!ctx.Game.NetCon.IsConnected)
             throw new RecordingStageException(RecordingFailureKind.NetConLost, "NetCon 未连接。");
 
-        var gameSessionChanged = !string.Equals(
-            _readyGameSessionId,
-            ctx.Game.GameSessionId,
-            StringComparison.Ordinal);
-
-        // Initialize one invite-only lobby per game process session. Repeating
-        // this for every node needlessly destroys/recreates the same lobby and
-        // may race the next replay command.
-        if (!string.Equals(_privateLobbyGameSessionId, ctx.Game.GameSessionId, StringComparison.Ordinal))
-        {
-            await MomentumReplaySession.EnsurePrivateSoloLobbyAsync(
-                ctx.Game.NetCon,
-                l => ctx.Log("Info", l),
-                token);
-            _privateLobbyGameSessionId = ctx.Game.GameSessionId;
-        }
-        else
-        {
-            ctx.Log("Info", "PrivateSoloLobbyReuse：复用当前游戏会话的私人单人大厅。");
-        }
-
-        // A new node must reload the map even when it belongs to the same
-        // staged task. Momentum can leave the previous TV replay at its end
-        // state; a subsequent mom_tv_replay_watch may be acknowledged without
-        // actually restarting playback. Reuse is therefore limited to the
-        // same node/attempt context only.
-        var mapChanged = !string.Equals(_readyMap, ctx.Task.MapName, StringComparison.OrdinalIgnoreCase);
-        var nodeChanged = !string.Equals(_readyNodeId, ctx.Node.Id, StringComparison.Ordinal);
-        // Keep the persisted state-machine path explicit even when the gate
-        // reuses an already-proven map; these stages mean "resolve/confirm map
-        // readiness", not necessarily "always issue a map command".
-        setStage(NodeExecutionStage.ChangingMap);
-        setStage(NodeExecutionStage.WaitingMapReady);
-        if (gameSessionChanged || mapChanged || nodeChanged || _forceMapReload)
-        {
-            try
-            {
-                await MomentumReplaySession.ChangeMapAsync(
-                    ctx.Game.NetCon,
-                    ctx.Task.MapName,
-                    l => ctx.Log("Info", l),
-                    token,
-                    timeouts: timeouts);
-            }
-            catch (TimeoutException ex)
-            {
-                throw new RecordingStageException(
-                    RecordingFailureKind.MapReadinessTimeout,
-                    ex.Message,
-                    ex);
-            }
-
-            _readyGameSessionId = ctx.Game.GameSessionId;
-            _readyMap = ctx.Task.MapName;
-            _readyNodeId = ctx.Node.Id;
-            _forceMapReload = false;
-            ctx.Log("Info", $"MapReady：{ctx.Task.MapName}");
-        }
-        else
-        {
-            ctx.Log("Info", $"MapReadyReuse：复用当前游戏会话中的地图 {ctx.Task.MapName}，不重复执行 map。");
-        }
-
-        // Build per-attempt user settings (prefix applied by the pipeline).
-        var user = RenderTaskRunner.ToUserSettingsForAttempt(ctx.Settings);
-        var relative = MomentumReplaySession.BuildGameRelativeReplayPath(ctx.Settings.GameRootPath, ctx.Node.ReplayPath);
-
-        var hostFps = Math.Max(1, user.SupersamplingMultiplier) * ProjectConstants.FinalOutputFramerate;
-        var pipeline = new TgaPipelineOrchestrator(timeouts);
-        pipeline.Changed += () => ctx.OnNodeStatusChanged?.Invoke(ctx.Node);
-        var health = new GameSessionHealthMonitor(ctx.Game as MomentumProcessController ?? throw new InvalidOperationException("需要 MomentumProcessController 健康监控"), ctx.Settings.WatchDirectory);
         var captureEnvironment = new CaptureConVarScope(ctx.Game.NetCon, ctx.Log);
-        Exception? primaryFailure = null;
-
         try
         {
-            var foregroundFpsLimit = SettingsMigration.NormalizeForegroundCaptureFpsLimit(user.ForegroundCaptureFpsLimit);
-            await captureEnvironment.ApplyAsync(
-                hostFps,
-                foregroundFpsLimit == 0 ? null : foregroundFpsLimit,
-                token);
-            ctx.Log("Info", $"录制环境已应用：超采样 {user.SupersamplingMultiplier}x → host_framerate {hostFps} → 成片 {ProjectConstants.FinalOutputFramerate}fps");
+            var gameSessionChanged = !string.Equals(
+                _readyGameSessionId,
+                ctx.Game.GameSessionId,
+                StringComparison.Ordinal);
 
-            ctx.Log("Info", ctx.Settings.HideHud
-                ? "录制 HUD：隐藏（cl_drawhud 0，包含顶部回放控制条）"
-                : "录制 HUD：显示（cl_drawhud 1）");
-            await ctx.Game.NetCon.ExecuteAsync(
-                ctx.Settings.HideHud ? "cl_drawhud 0" : "cl_drawhud 1",
-                TimeSpan.FromSeconds(10),
-                token);
-
-            setStage(NodeExecutionStage.PreparingCaptureBaseline);
-            _activePipeline = pipeline;
-            await pipeline.StartAsync(user, tempClip, captureSession, acceptPreSessionFiles: false);
-
-            var result = await CaptureEnvelopeRecorder.RecordAsync(
-                ctx.Game.NetCon,
-                pipeline,
-                user,
-                relative,
-                ctx.Replay.RunTimeSeconds,
-                health,
-                ctx.Phase,
-                entry => WriteStructuredLog(ctx, entry),
-                token,
-                timeouts,
-                setStage,
-                ctx.Telemetry);
-            _activePipeline = null;
-
-            // Media validation: real counters vs output file.
-            setStage(NodeExecutionStage.ValidatingClip);
-            var probe = ctx.MediaProbe.Probe(tempClip, expectedFps: ProjectConstants.FinalOutputFramerate);
-            if (!probe.IsValid)
-                throw new RecordingStageException(RecordingFailureKind.MediaValidationFault, $"媒体校验失败：{probe.Error}");
-
-            if (result.FirstFrameWidth > 0 && probe.Width > 0 &&
-                (probe.Width != result.FirstFrameWidth || probe.Height != result.FirstFrameHeight))
+            // A new node must reload the map even when it belongs to the same
+            // staged task. Momentum can leave the previous TV replay at its end
+            // state; a subsequent mom_tv_replay_watch may be acknowledged without
+            // actually restarting playback. Reuse is therefore limited to the
+            // same node/attempt context only.
+            var mapChanged = !string.Equals(_readyMap, ctx.Task.MapName, StringComparison.OrdinalIgnoreCase);
+            var nodeChanged = !string.Equals(_readyNodeId, ctx.Node.Id, StringComparison.Ordinal);
+            // Keep the persisted state-machine path explicit even when the gate
+            // reuses an already-proven map; these stages mean "resolve/confirm map
+            // readiness", not necessarily "always issue a map command".
+            setStage(NodeExecutionStage.ChangingMap);
+            setStage(NodeExecutionStage.WaitingMapReady);
+            if (gameSessionChanged || mapChanged || nodeChanged || _forceMapReload)
             {
-                throw new RecordingStageException(RecordingFailureKind.MediaValidationFault,
-                    $"分辨率不一致：clip={probe.Width}x{probe.Height} 源TGA={result.FirstFrameWidth}x{result.FirstFrameHeight}");
+                await captureEnvironment.CaptureOriginalAsync("mom_map_lobbies", token);
+                try
+                {
+                    await MomentumReplaySession.ChangeLocalMapAsync(
+                        ctx.Game.NetCon,
+                        ctx.Settings.GameRootPath,
+                        ctx.Task.MapName,
+                        l => ctx.Log("Info", l),
+                        token,
+                        timeouts: timeouts);
+                }
+                catch (TimeoutException ex)
+                {
+                    throw new RecordingStageException(
+                        RecordingFailureKind.MapReadinessTimeout,
+                        ex.Message,
+                        ex);
+                }
+
+                _readyGameSessionId = ctx.Game.GameSessionId;
+                _readyMap = ctx.Task.MapName;
+                _readyNodeId = ctx.Node.Id;
+                _forceMapReload = false;
+                ctx.Log("Info", $"MapReady：{ctx.Task.MapName}");
+            }
+            else
+            {
+                ctx.Log("Info", $"MapReadyReuse：复用当前游戏会话中的地图 {ctx.Task.MapName}，不重复执行 map。");
             }
 
-            var expectedDuration = result.ProducedFrames / (double)ProjectConstants.FinalOutputFramerate;
-            var tolerance = Math.Max(1.5, expectedDuration * 0.05);
-            if (Math.Abs(probe.DurationSeconds - expectedDuration) > tolerance)
-            {
-                throw new RecordingStageException(RecordingFailureKind.MediaValidationFault,
-                    $"时长不符：clip={probe.DurationSeconds:0.###}s 期望≈{expectedDuration:0.###}s（输出帧 {result.ProducedFrames}）");
-            }
+            // Build per-attempt user settings (prefix applied by the pipeline).
+            var user = RenderTaskRunner.ToUserSettingsForAttempt(ctx.Settings);
+            var relative = MomentumReplaySession.BuildGameRelativeReplayPath(ctx.Settings.GameRootPath, ctx.Node.ReplayPath);
 
-            // The replay metadata is an independent lower-bound proof. A
-            // visually static/stale replay state can otherwise satisfy the
-            // internal frame-count check with a tiny but self-consistent clip.
-            var minimumReplayDuration = Math.Max(0.5, ctx.Replay.RunTimeSeconds * 0.8);
-            if (probe.DurationSeconds < minimumReplayDuration)
-            {
-                _forceMapReload = true;
-                throw new RecordingStageException(
-                    RecordingFailureKind.MediaValidationFault,
-                    $"阶段成片明显不完整：clip={probe.DurationSeconds:0.###}s，" +
-                    $"回放元数据={ctx.Replay.RunTimeSeconds:0.###}s，最低要求={minimumReplayDuration:0.###}s。");
-            }
+            var hostFps = Math.Max(1, user.SupersamplingMultiplier) * ProjectConstants.FinalOutputFramerate;
+            var pipeline = new TgaPipelineOrchestrator(timeouts);
+            var health = new GameSessionHealthMonitor(ctx.Game as MomentumProcessController ?? throw new InvalidOperationException("需要 MomentumProcessController 健康监控"), ctx.Settings.WatchDirectory);
+            Exception? primaryFailure = null;
 
-            attempt = attempt with
-            {
-                FedCount = result.SubmittedFrames,
-                SubmittedFrameCount = result.SubmittedFrames,
-                LastTgaIndex = result.LastFrameIndex,
-            };
-
-            // Atomic commit: temp → stable clip.
-            setStage(NodeExecutionStage.CommittingClip);
-            AtomicFileCommitter.Commit(tempClip, ctx.StableClipPath);
-            ctx.Log("Info", $"AtomicCommit：{ctx.StableClipPath}");
-
-            return ctx.StableClipPath;
-        }
-        catch (Exception ex)
-        {
-            primaryFailure = ex;
-            if (ex is not OperationCanceledException || !token.IsCancellationRequested)
-                ctx.Log("Error", $"录制失败（{RecordingFailureClassifier.Classify(ex)}）：{ex.Message}；自动重试已关闭，正在收尾。");
-            throw;
-        }
-        finally
-        {
-            // Keep the consumer and watcher alive until endmovie and physical
-            // quiescence are confirmed. Cleanup drains before disposal/restore.
-            if (primaryFailure is not null)
-                await CleanupAttemptAsync(ctx, token.IsCancellationRequested
-                    ? CleanupReason.UserCanceled : CleanupReason.Failed);
-            _activePipeline = null;
-            ctx.Log("Info", pipeline.DiagnosticSummary);
-            ctx.Log("Info", pipeline.MotionDiagnosticsSummary);
             try
             {
-                await pipeline.DisposeAsync();
+                var foregroundFpsLimit = SettingsMigration.NormalizeForegroundCaptureFpsLimit(user.ForegroundCaptureFpsLimit);
+                await captureEnvironment.ApplyAsync(
+                    hostFps,
+                    foregroundFpsLimit == 0 ? null : foregroundFpsLimit,
+                    token);
+                ctx.Log("Info", $"录制环境已应用：超采样 {user.SupersamplingMultiplier}x → host_framerate {hostFps} → 成片 {ProjectConstants.FinalOutputFramerate}fps");
+
+                ctx.Log("Info", ctx.Settings.HideHud
+                    ? "录制 HUD：隐藏（cl_drawhud 0，包含顶部回放控制条）"
+                    : "录制 HUD：显示（cl_drawhud 1）");
+                await ctx.Game.NetCon.ExecuteAsync(
+                    ctx.Settings.HideHud ? "cl_drawhud 0" : "cl_drawhud 1",
+                    TimeSpan.FromSeconds(10),
+                    token);
+
+                setStage(NodeExecutionStage.PreparingCaptureBaseline);
+                using var ramGuard = new RamDiskRuntimeGuard(
+                    ramProof,
+                    captureSession.SequencePrefix,
+                    onViolation: violation => TriggerEmergencyRamDiskAbort(ctx, violation));
+                ramGuard.Start();
+
+                _activePipeline = pipeline;
+                await pipeline.StartAsync(user, tempClip, captureSession, acceptPreSessionFiles: false);
+
+                var result = await CaptureEnvelopeRecorder.RecordAsync(
+                    ctx.Game.NetCon,
+                    pipeline,
+                    user,
+                    relative,
+                    ctx.Replay.RunTimeSeconds,
+                    health,
+                    ctx.Phase,
+                    entry => WriteStructuredLog(ctx, entry),
+                    token,
+                    timeouts,
+                    setStage,
+                    ctx.Telemetry,
+                    ramGuard);
+                _activePipeline = null;
+
+                // Media validation: real counters vs output file.
+                setStage(NodeExecutionStage.ValidatingClip);
+                var probe = ctx.MediaProbe.Probe(tempClip, expectedFps: ProjectConstants.FinalOutputFramerate);
+                if (!probe.IsValid)
+                    throw new RecordingStageException(RecordingFailureKind.MediaValidationFault, $"媒体校验失败：{probe.Error}");
+
+                if (result.FirstFrameWidth > 0 && probe.Width > 0 &&
+                    (probe.Width != result.FirstFrameWidth || probe.Height != result.FirstFrameHeight))
+                {
+                    throw new RecordingStageException(RecordingFailureKind.MediaValidationFault,
+                        $"分辨率不一致：clip={probe.Width}x{probe.Height} 源TGA={result.FirstFrameWidth}x{result.FirstFrameHeight}");
+                }
+
+                var expectedDuration = result.ProducedFrames / (double)ProjectConstants.FinalOutputFramerate;
+                var tolerance = Math.Max(1.5, expectedDuration * 0.05);
+                if (Math.Abs(probe.DurationSeconds - expectedDuration) > tolerance)
+                {
+                    throw new RecordingStageException(RecordingFailureKind.MediaValidationFault,
+                        $"时长不符：clip={probe.DurationSeconds:0.###}s 期望≈{expectedDuration:0.###}s（输出帧 {result.ProducedFrames}）");
+                }
+
+                // The replay metadata is an independent lower-bound proof. A
+                // visually static/stale replay state can otherwise satisfy the
+                // internal frame-count check with a tiny but self-consistent clip.
+                var minimumReplayDuration = Math.Max(0.5, ctx.Replay.RunTimeSeconds * 0.8);
+                if (probe.DurationSeconds < minimumReplayDuration)
+                {
+                    _forceMapReload = true;
+                    throw new RecordingStageException(
+                        RecordingFailureKind.MediaValidationFault,
+                        $"阶段成片明显不完整：clip={probe.DurationSeconds:0.###}s，" +
+                        $"回放元数据={ctx.Replay.RunTimeSeconds:0.###}s，最低要求={minimumReplayDuration:0.###}s。");
+                }
+
+                // Atomic commit: temp → stable clip.
+                setStage(NodeExecutionStage.CommittingClip);
+                AtomicFileCommitter.Commit(tempClip, ctx.StableClipPath);
+                ctx.Log("Info", $"AtomicCommit：{ctx.StableClipPath}");
+
+                return new AttemptExecutionOutput(ctx.StableClipPath, result.SubmittedFrames, result.LastFrameIndex);
             }
-            catch (Exception cleanupError) when (primaryFailure is not null)
+            catch (Exception ex)
             {
-                ctx.Log("Warning", $"管线清理次级错误：{cleanupError.Message}");
+                primaryFailure = ex;
+                if (ex is not OperationCanceledException || !token.IsCancellationRequested)
+                {
+                    markPrimaryErrorLogged();
+                    ctx.Log("Error", $"录制失败（{RecordingFailureClassifier.Classify(ex)}）：{ex.Message}；自动重试已关闭，正在收尾。");
+                }
+                throw;
             }
             finally
             {
-                // Environment restoration must run even if pipeline disposal
-                // surfaces a late encoder/cleanup failure.
-                await captureEnvironment.RestoreAsync();
-            }
-            if (ctx.Settings.HideHud && ctx.Game.NetCon.IsConnected)
-            {
+                // Keep the consumer and watcher alive until endmovie and physical
+                // quiescence are confirmed. For RAM-disk / physical-IO violations,
+                // run the fast emergency abort path instead of waiting on a vanished
+                // or unsafe watch directory.
+                if (primaryFailure is RamDiskSafetyViolationException)
+                    await EmergencyCleanupAttemptAsync(ctx);
+                else if (primaryFailure is not null)
+                    await CleanupAttemptAsync(ctx, token.IsCancellationRequested
+                        ? CleanupReason.UserCanceled : CleanupReason.Failed);
+                _activePipeline = null;
+                ctx.Log("Info", pipeline.DiagnosticSummary);
+                ctx.Log("Info", pipeline.MotionDiagnosticsSummary);
                 try
                 {
-                    using var restoreCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                    await ctx.Game.NetCon.ExecuteAsync("cl_drawhud 1", TimeSpan.FromSeconds(10), restoreCts.Token);
-                    ctx.Log("Info", "录制 HUD：已恢复显示（cl_drawhud 1）");
+                    await pipeline.DisposeAsync();
                 }
-                catch (Exception ex)
+                catch (Exception cleanupError) when (primaryFailure is not null)
                 {
-                    // Restoring an attached user's display is best effort and
-                    // must not replace the primary recording result/failure.
-                    ctx.Log("Warning", $"录制结束后恢复 HUD 失败：{ex.Message}");
+                    ctx.Log("Warning", $"管线清理次级错误：{cleanupError.Message}");
+                }
+                finally
+                {
+                    // Environment restoration must run even if pipeline disposal
+                    // surfaces a late encoder/cleanup failure.
+                    await captureEnvironment.RestoreAsync();
+                }
+                if (ctx.Settings.HideHud && ctx.Game.NetCon.IsConnected)
+                {
+                    try
+                    {
+                        using var restoreCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                        await ctx.Game.NetCon.ExecuteAsync("cl_drawhud 1", TimeSpan.FromSeconds(10), restoreCts.Token);
+                        ctx.Log("Info", "录制 HUD：已恢复显示（cl_drawhud 1）");
+                    }
+                    catch (Exception ex)
+                    {
+                        // Restoring an attached user's display is best effort and
+                        // must not replace the primary recording result/failure.
+                        ctx.Log("Warning", $"录制结束后恢复 HUD 失败：{ex.Message}");
+                    }
                 }
             }
+        }
+        finally
+        {
+            await captureEnvironment.RestoreAsync();
         }
     }
 
@@ -573,6 +588,67 @@ public sealed class NodeExecutionCoordinator
             $"StackTrace={exception.StackTrace ?? "-"}";
     }
 
+    private async Task<CaptureCleanupResult> EmergencyCleanupAttemptAsync(NodeExecutionContext ctx)
+    {
+        if (_attemptCleanup is not null)
+            return _attemptCleanup;
+
+        using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        _attemptCleanup = await ctx.CleanupCoordinator.EmergencyAbortCleanupAsync(
+            _activePipeline,
+            ctx.Game as MomentumProcessController,
+            cleanupCts.Token);
+        ctx.Log("Error", $"EmergencyCleanupBoundary MovieStopped={_attemptCleanup.MovieStopConfirmed} " +
+            $"State={_attemptCleanup.CleanupState}");
+        _activePipeline = null;
+        return _attemptCleanup;
+    }
+
+    private static void TriggerEmergencyRamDiskAbort(NodeExecutionContext ctx, RamDiskSafetyViolationException violation)
+    {
+        try
+        {
+            ctx.Log("Error", $"[紧急中断·内存盘/IO保护] Kind={violation.ViolationKind} {violation.Message}");
+        }
+        catch
+        {
+            // ignore logging error during emergency abort
+        }
+
+        var endMovieSent = false;
+        if (ctx.Game.NetCon.IsConnected)
+        {
+            try
+            {
+                using var fastCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                ctx.Game.NetCon.SendAsync("endmovie", fastCts.Token).GetAwaiter().GetResult();
+                endMovieSent = true;
+            }
+            catch
+            {
+                endMovieSent = false;
+            }
+        }
+
+        // If we own the game process and either physical disk TGA writes were detected
+        // or endmovie could not be sent immediately, kill the game process immediately
+        // to stop any further disk I/O writes.
+        if (ctx.Game is MomentumProcessController mpc && mpc.Process is { HasExited: false } proc)
+        {
+            if (mpc.OwnsProcess &&
+                (violation.ViolationKind == RamDiskViolationKind.PhysicalDiskTgaWriteDetected || !endMovieSent))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+            }
+            else if (!mpc.OwnsProcess && !endMovieSent &&
+                     violation.ViolationKind == RamDiskViolationKind.PhysicalDiskTgaWriteDetected)
+            {
+                // Attached user process is actively hammering physical disk and NetCon is unreachable.
+                try { proc.Kill(entireProcessTree: true); } catch { }
+            }
+        }
+    }
+
     private async Task<CaptureCleanupResult> CleanupAttemptAsync(NodeExecutionContext ctx, CleanupReason reason)
     {
         if (_attemptCleanup is not null)
@@ -640,19 +716,50 @@ public static class AtomicFileCommitter
 {
     public static void Commit(string tempPath, string destinationPath)
     {
+        var fullTemp = Path.GetFullPath(tempPath);
         var fullDest = Path.GetFullPath(destinationPath);
         var dir = Path.GetDirectoryName(fullDest) ?? throw new InvalidOperationException("目标目录无效。");
         Directory.CreateDirectory(dir);
 
-        if (!File.Exists(tempPath))
-            throw new FileNotFoundException("临时输出不存在，无法提交。", tempPath);
+        if (!File.Exists(fullTemp))
+            throw new FileNotFoundException("临时输出不存在，无法提交。", fullTemp);
 
-        // Flush to disk before the atomic move.
-        using (var fs = new FileStream(tempPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        var sameVolume = string.Equals(
+            Path.GetPathRoot(fullTemp),
+            Path.GetPathRoot(fullDest),
+            StringComparison.OrdinalIgnoreCase);
+
+        if (sameVolume)
         {
-            fs.Flush(flushToDisk: true);
+            // FlushFileBuffers requires write access on Windows.
+            using (var fs = new FileStream(fullTemp, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+            {
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(fullTemp, fullDest, overwrite: true);
+            return;
         }
 
-        File.Move(tempPath, fullDest, overwrite: true);
+        // Cross-volume commit: stage on destination volume, flush, atomic rename, then remove source temp.
+        var stagingPath = Path.Combine(dir, $".{Path.GetFileName(fullDest)}.{Guid.NewGuid():N}.staging.tmp");
+        try
+        {
+            using (var src = new FileStream(fullTemp, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.SequentialScan))
+            using (var dst = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1024 * 1024))
+            {
+                src.CopyTo(dst, 1024 * 1024);
+                dst.Flush(flushToDisk: true);
+            }
+
+            File.Move(stagingPath, fullDest, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(stagingPath)) File.Delete(stagingPath); } catch { }
+            throw;
+        }
+
+        try { File.Delete(fullTemp); } catch { }
     }
 }

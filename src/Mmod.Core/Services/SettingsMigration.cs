@@ -17,7 +17,7 @@ public static class SettingsMigration
         settings.VideoProcessing = VideoProcessorCatalog.Normalize(settings.VideoProcessing);
 
         settings.SupersamplingMultiplier = Math.Clamp(settings.SupersamplingMultiplier, 1, 64);
-        settings.Exposure = Math.Clamp(settings.Exposure, 0.05, 1.0);
+        settings.Exposure = NormalizeExposure(settings.Exposure, settings.MotionBlurWeightMode);
         settings.ShutterAngle = Math.Clamp(settings.ShutterAngle, 180.0, 360.0);
         settings.IntermediateTargetBitrate = NormalizeTargetBitrate(settings.IntermediateTargetBitrate);
         settings.ObsCaptureFramerate = ProjectConstants.NormalizeObsCaptureFramerate(settings.ObsCaptureFramerate);
@@ -38,7 +38,7 @@ public static class SettingsMigration
         return snapshot with
         {
             SupersamplingMultiplier = Math.Clamp(snapshot.SupersamplingMultiplier, 1, 64),
-            Exposure = Math.Clamp(snapshot.Exposure, 0.05, 1.0),
+            Exposure = NormalizeExposure(snapshot.Exposure, snapshot.MotionBlurMode),
             ShutterAngle = Math.Clamp(snapshot.ShutterAngle, 180.0, 360.0),
             TargetBitrate = NormalizeTargetBitrate(snapshot.TargetBitrate),
             DiskSafetyFreePercent = DiskSafetyPolicy.NormalizeSafetyPercent(snapshot.DiskSafetyFreePercent),
@@ -46,6 +46,12 @@ public static class SettingsMigration
             VideoProcessing = processing,
         };
     }
+
+    private static double NormalizeExposure(double value, MotionBlurWeightMode mode) =>
+        mode == MotionBlurWeightMode.SvrExposure ? NormalizeSvrExposure(value) : Math.Clamp(value, 0.05, 1.0);
+
+    public static double NormalizeSvrExposure(double value) =>
+        double.IsFinite(value) ? Math.Clamp(value, 0.0, 1.0) : ProjectConstants.DefaultSvrExposure;
 
     public static double NormalizeShutterAngle(double angle) => Math.Clamp(angle, 180.0, 360.0);
 

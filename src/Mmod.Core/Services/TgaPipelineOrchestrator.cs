@@ -137,7 +137,7 @@ public sealed class TgaPipelineOrchestrator : ICapturePipeline, IAsyncDisposable
             throw new InvalidOperationException($"TGA 监视目录不存在：{watchDir}");
 
         var outputDir = string.IsNullOrWhiteSpace(settings.VideoOutputDirectory)
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "mmod_record_next")
+            ? AppDataPaths.DefaultOutputDirectory
             : settings.VideoOutputDirectory;
         Directory.CreateDirectory(outputDir);
 
@@ -479,8 +479,9 @@ public sealed class TgaPipelineOrchestrator : ICapturePipeline, IAsyncDisposable
         Interlocked.Increment(ref _submitCount);
         _submittedInputFrames++;
         _fed++;
+        var previousOutputFrames = _outputFrames;
         _outputFrames = session.GetProgress().Done;
-        if (_submittedInputFrames % session.BlendFrames == 0)
+        if (_outputFrames > previousOutputFrames)
             _motionDiagnostics.Sample(frame.Bgra, frame.Width, frame.Height,
                 frame.FrameIndex, ProjectConstants.FinalOutputFramerate);
         TrackPlaybackEvidence(frame.Bgra, frame.Width, frame.Height);

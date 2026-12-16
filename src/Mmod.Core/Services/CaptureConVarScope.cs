@@ -20,10 +20,31 @@ public sealed class CaptureConVarScope
         _log = log;
     }
 
+    public async Task CaptureOriginalAsync(string name, CancellationToken token)
+    {
+        if (_captured.Any(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)))
+            return;
+
+        var original = await TryReadAsync(name, token);
+        if (original is null)
+        {
+            _log("Warning", $"录制环境：无法可靠读取 {name} 原值，结束后不会恢复该变量。");
+            return;
+        }
+
+        _captured.Add(new CapturedConVar(name, original.Value));
+        _log("Info", $"录制环境：已记录 {name} 原值 {Format(original.Value)}");
+    }
+
     public async Task ApplyAsync(int hostFramerate, int? foregroundFpsLimit, CancellationToken token)
     {
         await CaptureAndSetRequiredAsync("sv_cheats", 1, 0, token);
 
+        await TryCaptureAndSetAsync("mom_toasts_enable", 0, token);
+        await TryCaptureAndSetAsync("mom_hud_endofrun_autoshow", 0, token);
+        await TryCaptureAndSetAsync("mom_hud_speedometer_show", 1, token);
+        await TryCaptureAndSetAsync("mom_hud_version_info", 0, token);
+        await TryCaptureAndSetAsync("cl_showpos", 0, token);
         await TryCaptureAndSetAsync("mat_queue_mode", 0, token);
         await TryCaptureAndSetAsync("engine_no_focus_sleep", 0, token);
         await TryCaptureAndSetAsync("cl_predict", 0, token);
@@ -48,7 +69,7 @@ public sealed class CaptureConVarScope
 
     public async Task RestoreAsync()
     {
-        if (!_netCon.IsConnected)
+        if (_captured.Count == 0 || !_netCon.IsConnected)
             return;
 
         for (var i = _captured.Count - 1; i >= 0; i--)

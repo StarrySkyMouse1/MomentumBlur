@@ -1,7 +1,7 @@
 # Mmod.App 设计稿（960×720 基线）
 
 离线快照，供不打开设计文件时查阅。源文件为 Ardot 画布 `725691702565967`，
-本目录 PNG 由画布 1:1 导出（scale=2）。
+本目录 PNG 来自旧版设计画布（scale=2）。当前应用固定进入「任务」，侧栏提供「任务」和「设置」，标题栏只显示应用名。
 
 ## 设计基线
 
@@ -24,8 +24,8 @@
 | 文件 | 画板 | 对应源码 |
 |---|---|---|
 | `00-overview-960x720.png` | 总览 · 设计原则与代码文件对照 | —（说明页） |
-| `01-compose-tga-960x720.png` | 合成页 · 游戏 TGA 监视中 | `Views/Pages/ComposePage.xaml` |
-| `02-compose-obs-batch-960x720.png` | 合成页 · OBS 批量 | `Views/Pages/ComposePage.xaml` |
+| `01-compose-tga-960x720.png` | 旧版合成页 · 游戏 TGA 监视中 | 见旧版归档分支 |
+| `02-compose-obs-batch-960x720.png` | 旧版合成页 · OBS 批量 | 见旧版归档分支 |
 | `03-tasks-tabview-telemetry-960x720.png` | 任务页 · 三页签 + 底部遥测条 | `Views/Pages/TasksPage.xaml` |
 | `04-interaction-states-960x720.png` | 交互状态与反馈 | 全局（`Services/DialogService.cs`） |
 | `05-settings-capture-960x720.png` | 设置页 · 捕获与合成 / 输出与编码 | `Views/Pages/SettingsPage.xaml` |
@@ -36,8 +36,7 @@
 
 1. **任务页**：`ui:TabView` 三页签（回放记录 / 执行队列 / 任务详情）+ **底部常驻遥测条**。
    不使用三栏并排（窄窗口下三栏不可读）。
-2. **设置页**：**横向六页签**（捕获与合成 / 画质处理 / 后期·4K / 游戏 TGA / OBS 模式 / 磁盘与安全）。
-   不使用左侧子导航（会与主 `NavigationView` 形成双重导航）。
+2. **设置页**由「录制路径」「TGA 录制」「运动模糊与输出」三组核心配置组成。
 3. **排版口径**：按 `FontTypography` 语义层级描述（TitleLarge / Title / BodyStrong / Body / Caption），
    而非固定字号数值。
 4. **零自绘**：全部使用 WPF-UI 现成组件；颜色只引 `DynamicResource` 主题资源键。

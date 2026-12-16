@@ -38,11 +38,21 @@ public sealed class MomentumNetConClient : INetConClient
             catch (Exception ex)
             {
                 last = ex;
-                try { _client?.Dispose(); } catch { }
+                ResetConnection();
                 await Task.Delay(500, token);
             }
         }
         throw new TimeoutException("无法连接 Momentum Mod NetCon。", last);
+    }
+
+    private void ResetConnection()
+    {
+        try { _writer?.Dispose(); } catch { }
+        try { _reader?.Dispose(); } catch { }
+        try { _client?.Dispose(); } catch { }
+        _writer = null;
+        _reader = null;
+        _client = null;
     }
 
     public Task ExecuteAsync(string command, TimeSpan timeout, CancellationToken token)
@@ -81,6 +91,7 @@ public sealed class MomentumNetConClient : INetConClient
             var marker = "MMOD_ACK_" + Guid.NewGuid().ToString("N");
             var sentAt = DateTime.UtcNow;
             var captured = new List<string>();
+            string? matchedFailure = null;
             await _writer.WriteLineAsync($"{command}; echo {marker}");
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeoutCts.CancelAfter(timeout);
@@ -91,19 +102,20 @@ public sealed class MomentumNetConClient : INetConClient
                 captured.Add(line);
                 if (failure?.Invoke(line) == true)
                     throw new InvalidOperationException(line.Trim());
-                if (failurePatterns is not null)
+                if (matchedFailure is null && failurePatterns is not null)
                 {
                     foreach (var pattern in failurePatterns)
                     {
                         if (line.Contains(pattern, StringComparison.OrdinalIgnoreCase))
                         {
-                            return new NetConCommandResult(command, marker, sentAt, DateTime.UtcNow, captured, pattern);
+                            matchedFailure = pattern;
+                            break;
                         }
                     }
                 }
                 if (line.Contains(marker, StringComparison.Ordinal))
                 {
-                    return new NetConCommandResult(command, marker, sentAt, DateTime.UtcNow, captured, null);
+                    return new NetConCommandResult(command, marker, sentAt, DateTime.UtcNow, captured, matchedFailure);
                 }
             }
         }

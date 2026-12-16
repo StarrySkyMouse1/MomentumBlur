@@ -5,7 +5,7 @@ using Mmod.Core.Services;
 
 /// <summary>
 /// Builds NativeSessionOptions from a UserSettings snapshot. Both the TGA
-/// pipeline and the OBS synthesis path go through here so the quality config
+/// pipeline and the video-file smoke path go through here so the quality config
 /// reaches Native identically for every capture mode.
 /// </summary>
 public static class NativeSessionFactory

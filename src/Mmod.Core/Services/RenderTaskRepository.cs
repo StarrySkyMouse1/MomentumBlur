@@ -10,10 +10,7 @@ public sealed class RenderTaskRepository
 
     public RenderTaskRepository(string? databasePath = null)
     {
-        databasePath ??= Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            ProjectConstants.AppDataFolderName,
-            ProjectConstants.TaskDatabaseFileName);
+        databasePath ??= AppDataPaths.TaskDatabasePath;
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(databasePath))!);
         _connectionString = new SqliteConnectionStringBuilder { DataSource = databasePath }.ToString();
         Initialize();
@@ -593,6 +590,27 @@ public sealed class RenderTaskRepository
         transaction.Commit();
     }
 
+    public bool TryAddLog(string taskId, string? nodeId, string level, string message)
+    {
+        if (string.IsNullOrWhiteSpace(taskId))
+            return false;
+
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        using (var exists = connection.CreateCommand())
+        {
+            exists.Transaction = transaction;
+            exists.CommandText = "SELECT 1 FROM render_tasks WHERE id=$id LIMIT 1;";
+            exists.Parameters.AddWithValue("$id", taskId);
+            if (exists.ExecuteScalar() is null)
+                return false;
+        }
+
+        InsertLog(connection, transaction, taskId, nodeId, level, message);
+        transaction.Commit();
+        return true;
+    }
+
     public void MovePendingTask(string taskId, int newPosition)
     {
         using var connection = Open();
@@ -616,13 +634,24 @@ public sealed class RenderTaskRepository
     public void DeleteTaskRecord(string taskId)
     {
         using var connection = Open();
+        using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = "DELETE FROM render_tasks WHERE id=$id AND status NOT IN ($running, $starting, $merging);";
         command.Parameters.AddWithValue("$id", taskId);
         command.Parameters.AddWithValue("$running", (int)RenderTaskStatus.Running);
         command.Parameters.AddWithValue("$starting", (int)RenderTaskStatus.Starting);
         command.Parameters.AddWithValue("$merging", (int)RenderTaskStatus.Merging);
-        command.ExecuteNonQuery();
+        var affected = command.ExecuteNonQuery();
+        if (affected > 0)
+        {
+            using var deleteAttempts = connection.CreateCommand();
+            deleteAttempts.Transaction = transaction;
+            deleteAttempts.CommandText = "DELETE FROM render_attempts WHERE task_id=$id;";
+            deleteAttempts.Parameters.AddWithValue("$id", taskId);
+            deleteAttempts.ExecuteNonQuery();
+        }
+        transaction.Commit();
     }
 
     private void Initialize()

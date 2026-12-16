@@ -66,75 +66,44 @@ public sealed class InverseBooleanToVisibilityConverter : IValueConverter
         throw new NotSupportedException();
 }
 
-/// <summary>
-/// 布尔选中态 → ui:Button 的 ControlAppearance。
-/// WPF-UI 4.3.0 没有分段器（Segmented Control），用 ui:Button 的 Appearance 表达选中态。
-///
-/// 默认（无 ConverterParameter）：true → Primary（强调色填充），false → Secondary（中性）。
-/// ConverterParameter = "titlebar"：true → Secondary（受控填充 + 描边），false → Transparent（无填充、保留悬停反馈）。
-/// 标题栏顶层的模式开关走这一支：选中态由强调色文字 + 受控填充表达，
-/// 不占用「每屏仅一个 Primary」的主操作层级。
-/// </summary>
+/// <summary>使用强调色标记选中的分段按钮。</summary>
 public sealed class BooleanToControlAppearanceConverter : IValueConverter
 {
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        var mode = parameter as string;
-        if (string.Equals(mode, "titlebar", StringComparison.Ordinal))
-            return value is true ? ControlAppearance.Secondary : ControlAppearance.Transparent;
-
-        return value is true ? ControlAppearance.Primary : ControlAppearance.Secondary;
-    }
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
+        value is true ? ControlAppearance.Primary : ControlAppearance.Secondary;
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
         throw new NotSupportedException();
 }
 
 /// <summary>
-/// 布尔 → 主题画刷。ConverterParameter 形如 "TrueKey|FalseKey"，
-/// 两个资源键都通过 <see cref="Application.TryFindResource"/> 解析，颜色不硬编码。
-/// 键不存在时返回 <see cref="DependencyProperty.UnsetValue"/>，绑定会回落到继承值。
+/// 配置验证状态（bool IsReady）→ Fluent 主题语义画刷。
+/// ConverterParameter: indicator / text / border / background
 /// </summary>
-public sealed class BooleanToThemeBrushConverter : IValueConverter
+public sealed class ReadinessToBrushConverter : IValueConverter
 {
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
     {
-        var spec = parameter as string ?? string.Empty;
-        var separator = spec.IndexOf('|');
-        if (separator <= 0)
-            return DependencyProperty.UnsetValue;
+        var isReady = value is true;
+        var role = parameter as string ?? "indicator";
+        var primaryKey = role switch
+        {
+            "background" => isReady
+                ? "SystemFillColorSuccessBackgroundBrush"
+                : "SystemFillColorCriticalBackgroundBrush",
+            _ => isReady
+                ? "SystemFillColorSuccessBrush"
+                : "SystemFillColorCriticalBrush",
+        };
 
-        var key = value is true ? spec[..separator] : spec[(separator + 1)..];
-        if (string.IsNullOrWhiteSpace(key))
-            return DependencyProperty.UnsetValue;
+        var found = Application.Current?.TryFindResource(primaryKey);
+        if (found is not null)
+            return found;
 
-        return Application.Current.TryFindResource(key) ?? DependencyProperty.UnsetValue;
-    }
+        if (role == "background")
+            return Application.Current?.TryFindResource("ControlFillColorDefaultBrush") ?? DependencyProperty.UnsetValue;
 
-    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
-        throw new NotSupportedException();
-}
-
-/// <summary>
-/// OBS 批量项状态文字 → ui:InfoBadge 的 InfoBadgeSeverity。
-/// 与合成服务真实写入的 Status 文案一一对应（待处理 / 合成中… / 合成中 n/m /
-/// 完成：… / 完成（无文件？） / 已取消 / 失败：…）。
-/// WPF-UI 4.3.0 的 InfoBadgeSeverity 无 Neutral：排队等中性态用 Informational。
-/// </summary>
-public sealed class BatchStatusToSeverityConverter : IValueConverter
-{
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        var status = value as string ?? string.Empty;
-        if (status.StartsWith("失败", StringComparison.Ordinal))
-            return InfoBadgeSeverity.Critical;
-        if (status.StartsWith("已取消", StringComparison.Ordinal))
-            return InfoBadgeSeverity.Caution;
-        if (status.StartsWith("完成", StringComparison.Ordinal))
-            return InfoBadgeSeverity.Success;
-        if (status.StartsWith("合成中", StringComparison.Ordinal))
-            return InfoBadgeSeverity.Attention;
-        return InfoBadgeSeverity.Informational;
+        return DependencyProperty.UnsetValue;
     }
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>

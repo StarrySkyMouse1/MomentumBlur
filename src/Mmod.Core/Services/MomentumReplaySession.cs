@@ -28,9 +28,9 @@ public static class MomentumReplaySession
     {
         var replay = Quote(gameRelativeReplayPath);
         var sb = new StringBuilder();
+        sb.AppendLine("mom_map_lobbies 0");
         sb.AppendLine("mom_lobby_leave");
-        sb.AppendLine("mom_lobby_type 0");
-        sb.AppendLine("mom_lobby_create");
+        sb.AppendLine("sv_lan 1");
         sb.AppendLine($"map {Quote(mapName)}");
         sb.AppendLine("startmovie frame tga");
         sb.AppendLine($"mom_tv_replay_watch {replay}");
@@ -38,22 +38,38 @@ public static class MomentumReplaySession
         return sb.ToString().TrimEnd();
     }
 
-    /// <summary>
-    /// Leaves any inherited lobby, then creates an invite-only Steam lobby for
-    /// this game session. This preserves the signed-in Steam identity/avatar
-    /// while preventing public lobby players and chat from entering capture.
-    /// </summary>
-    public static async Task EnsurePrivateSoloLobbyAsync(
+    public static async Task ChangeLocalMapAsync(
         INetConClient netCon,
+        string gameRoot,
+        string mapName,
         Action<string>? log,
-        CancellationToken token)
+        CancellationToken token,
+        RecordingTimeoutPolicy? timeouts = null)
     {
-        log?.Invoke("PrivateSoloLobby：离开当前大厅…");
-        await netCon.ExecuteAsync("mom_lobby_leave", TimeSpan.FromSeconds(10), token);
-        log?.Invoke("PrivateSoloLobby：设置为仅邀请并创建私人大厅…");
-        await netCon.ExecuteAsync("mom_lobby_type 0", TimeSpan.FromSeconds(10), token);
-        await netCon.ExecuteAsync("mom_lobby_create", TimeSpan.FromSeconds(10), token);
-        log?.Invoke("PrivateSoloLobby：私人单人大厅已初始化（保留 Steam 登录）");
+        if (!Regex.IsMatch(mapName, @"\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z", RegexOptions.CultureInvariant))
+            throw new InvalidOperationException($"地图名无效：{mapName}");
+
+        var bspPath = Path.Combine(gameRoot, "momentum", "maps", $"{mapName}.bsp");
+        if (!File.Exists(bspPath))
+            throw new FileNotFoundException($"缺少本地地图 {mapName}.bsp，离线任务需要先准备地图文件。", bspPath);
+
+        var timeout = TimeSpan.FromSeconds(10);
+        await netCon.ExecuteAsync("mom_map_lobbies 0; mom_lobby_leave; sv_lan 1", timeout, token);
+        await VerifyLocalMapModeAsync(netCon, timeout, token);
+
+        log?.Invoke($"LocalMap：已关闭自动地图大厅，加载本地 BSP {mapName}。");
+        await ChangeMapAsync(netCon, mapName, log, token, timeouts: timeouts);
+        await VerifyLocalMapModeAsync(netCon, timeout, token);
+    }
+
+    private static async Task VerifyLocalMapModeAsync(INetConClient netCon, TimeSpan timeout, CancellationToken token)
+    {
+        var result = await netCon.ExecuteStrictAsync("mom_map_lobbies; sv_lan", timeout, [], token);
+        if (!TryReadNumericConVar(result, "mom_map_lobbies", out var mapLobbies) || mapLobbies != 0 ||
+            !TryReadNumericConVar(result, "sv_lan", out var lan) || lan != 1)
+        {
+            throw new InvalidOperationException("无法确认离线地图模式（需要 mom_map_lobbies 0 和 sv_lan 1）。");
+        }
     }
 
     /// <summary>
@@ -156,9 +172,10 @@ public static class MomentumReplaySession
         string sequenceName,
         RecordingTimeoutPolicy timeouts,
         Action<string>? log,
-        CancellationToken token)
+        CancellationToken token,
+        bool useCaptureSubfolder = false)
     {
-        var cmd = WatchDirectoryHelper.BuildGameStartmovieCommand(sequenceName);
+        var cmd = WatchDirectoryHelper.BuildGameStartmovieCommand(sequenceName, useCaptureSubfolder);
         log?.Invoke($"StartMovie：{cmd}");
         var result = await netCon.ExecuteStrictAsync(cmd, timeouts.StartMovieTimeout, StartMovieFailurePatterns, token);
         if (result.MatchedFailurePattern is not null)

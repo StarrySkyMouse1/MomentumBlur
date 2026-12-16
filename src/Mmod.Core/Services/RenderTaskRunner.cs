@@ -26,6 +26,7 @@ public sealed class RenderTaskRunner : IAsyncDisposable
     public string Status { get => _failureStatus ?? _status; private set => _status = value; }
     public CaptureRuntimeSnapshot RuntimeSnapshot { get; private set; } = CaptureRuntimeSnapshot.Empty;
     public event Action? Changed;
+    public event Action<string, string>? CriticalAlert;
 
     public RenderTaskRunner(RenderTaskRepository repository) { _repository = repository; }
 
@@ -144,9 +145,21 @@ public sealed class RenderTaskRunner : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _failureStatus = "执行失败并暂停（不会自动重试）：" + ex.Message;
-            Changed?.Invoke();
-            await HandleQueueInterruptionAsync(game, RenderTaskStatus.FailedNeedsAttention, ex.Message);
+            var ramViolation = ex as RamDiskSafetyViolationException
+                ?? (ex as NodeExecutionFailedException)?.InnerException as RamDiskSafetyViolationException;
+            if (ramViolation is not null)
+            {
+                _failureStatus = "紧急中断（内存盘 / 磁盘 IO 保护）：" + ramViolation.Message;
+                Changed?.Invoke();
+                await HandleQueueInterruptionAsync(game, RenderTaskStatus.FailedNeedsAttention, ramViolation.Message, emergencyAbort: true);
+                CriticalAlert?.Invoke("紧急中断：内存盘 / 磁盘 IO 保护触发", ramViolation.Message);
+            }
+            else
+            {
+                _failureStatus = "执行失败并暂停（不会自动重试）：" + ex.Message;
+                Changed?.Invoke();
+                await HandleQueueInterruptionAsync(game, RenderTaskStatus.FailedNeedsAttention, ex.Message);
+            }
         }
         finally
         {
@@ -163,28 +176,38 @@ public sealed class RenderTaskRunner : IAsyncDisposable
     /// StopNow / fatal interruption: unified cleanup barrier with an
     /// independent bounded token, then owned-process shutdown per policy.
     /// </summary>
-    private async Task HandleQueueInterruptionAsync(MomentumProcessController? game, RenderTaskStatus taskStatus, string message)
+    private async Task HandleQueueInterruptionAsync(
+        MomentumProcessController? game,
+        RenderTaskStatus taskStatus,
+        string message,
+        bool emergencyAbort = false)
     {
         var active = _repository.GetTasks(false)
             .FirstOrDefault(x => x.Status is RenderTaskStatus.Starting or RenderTaskStatus.Running or RenderTaskStatus.Merging);
         if (active is not null)
             _repository.UpdateTaskStatus(active.Id, taskStatus, message);
 
-        using var cleanupCts = new CancellationTokenSource(_timeouts.CleanupHardLimit);
+        using var cleanupCts = new CancellationTokenSource(emergencyAbort ? TimeSpan.FromSeconds(5) : _timeouts.CleanupHardLimit);
         try
         {
             if (game is not null)
             {
-                var cleanup = await _cleanup.CleanupAsync(null, game, CleanupReason.UserCanceled, cleanupCts.Token);
-                foreach (var secondary in cleanup.SecondaryErrors)
-                    _repository.AddLog(active?.Id ?? string.Empty, null, "Warning", $"清理次级错误：{secondary}");
+                var cleanup = emergencyAbort
+                    ? await _cleanup.EmergencyAbortCleanupAsync(null, game, cleanupCts.Token)
+                    : await _cleanup.CleanupAsync(null, game, CleanupReason.UserCanceled, cleanupCts.Token);
+                if (active is not null)
+                {
+                    foreach (var secondary in cleanup.SecondaryErrors)
+                        _repository.TryAddLog(active.Id, null, "Warning", $"清理次级错误：{secondary}");
+                }
                 if (game.OwnsProcess)
                     await game.ShutdownOwnedProcessAsync(_timeouts, cleanupCts.Token);
             }
         }
         catch (Exception ex)
         {
-            _repository.AddLog(active?.Id ?? string.Empty, null, "Error", $"队列中断清理异常：{ex.Message}");
+            if (active is not null)
+                _repository.TryAddLog(active.Id, null, "Error", $"队列中断清理异常：{ex.Message}");
         }
         finally
         {
@@ -209,11 +232,7 @@ public sealed class RenderTaskRunner : IAsyncDisposable
         RenderSettingsSnapshot settings,
         CancellationToken token)
     {
-        var workDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            ProjectConstants.AppDataFolderName,
-            ProjectConstants.TaskWorkFolderName,
-            task.Id);
+        var workDir = Path.Combine(AppDataPaths.TaskWorkRoot, task.Id);
         Directory.CreateDirectory(workDir);
         var isSingle = _repository.GetNodes(task.Id).Count == 1;
         var stableClip = isSingle
@@ -432,7 +451,7 @@ public sealed class RenderTaskRunner : IAsyncDisposable
             }
             catch (Exception clearEx)
             {
-                _repository.AddLog(attempt.TaskId, attempt.NodeId, "Error",
+                _repository.TryAddLog(attempt.TaskId, attempt.NodeId, "Error",
                     $"崩溃恢复清除 Pending partial 失败：{clearEx.Message}");
             }
         }
@@ -440,7 +459,7 @@ public sealed class RenderTaskRunner : IAsyncDisposable
         {
             if (string.IsNullOrWhiteSpace(attempt.PartialPath) || !File.Exists(attempt.PartialPath))
                 continue;
-            _repository.AddLog(attempt.TaskId, attempt.NodeId, "Info",
+            _repository.TryAddLog(attempt.TaskId, attempt.NodeId, "Info",
                 $"崩溃恢复保留已验证 partial：{attempt.PartialPath}（输出帧 {attempt.PartialOutputFrames ?? 0}，{attempt.PartialValidatedAt:O}）");
         }
 
@@ -466,11 +485,11 @@ public sealed class RenderTaskRunner : IAsyncDisposable
         if (!Directory.Exists(s.GameRootPath)) throw new DirectoryNotFoundException("游戏根目录不存在。");
         if (!Directory.Exists(s.WatchDirectory)) throw new DirectoryNotFoundException("TGA 监视目录不存在。");
 
-        // 严格闸门：任务执行前必须确认链接目录已创建且指向内存盘（RAM 监视目录下的 momentum），
-        // 实际监视目录必须是该内存盘目标；不允许未链接时直接在磁盘上执行任务。
+        // 严格闸门：任务执行前必须确认监视目录是已挂载的内存盘、链接目录已创建且内核路径
+        // 指向该内存盘目标；不允许未链接或非内存盘时直接在物理磁盘上执行任务。
         var attemptUser = ToUserSettingsForAttempt(s);
         var effectiveWatch = WatchDirectoryHelper.ResolveEffectiveWatchDirectory(attemptUser, attemptUser.GameRootPath);
-        MomentumDirectoryLinkService.EnsureCaptureTargetOnRam(s.GameRootPath, s.WatchDirectory, effectiveWatch);
+        MomentumDirectoryLinkService.VerifyCaptureLinkAndRamDisk(s.GameRootPath, s.WatchDirectory, effectiveWatch);
 
         Directory.CreateDirectory(s.OutputDirectory);
     }
@@ -482,7 +501,6 @@ public sealed class RenderTaskRunner : IAsyncDisposable
     /// </summary>
     public static UserSettings ToUserSettingsForAttempt(RenderSettingsSnapshot s) => new()
     {
-        CaptureMode = CaptureMode.Tga,
         SupersamplingMultiplier = s.SupersamplingMultiplier,
         Exposure = s.Exposure,
         RamDiskWatchDirectory = s.WatchDirectory,

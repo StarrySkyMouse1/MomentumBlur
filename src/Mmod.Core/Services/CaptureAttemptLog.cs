@@ -11,6 +11,7 @@ internal sealed class CaptureAttemptLog : IDisposable
     private readonly Action<string> _reportFailure;
     private readonly object _gate = new();
     private bool _failed;
+    private bool _disposed;
 
     public CaptureAttemptLog(string path, INetConClient netCon, Action<string> reportFailure)
     {
@@ -25,7 +26,7 @@ internal sealed class CaptureAttemptLog : IDisposable
     {
         lock (_gate)
         {
-            if (_failed)
+            if (_disposed || _failed)
                 return;
             try { _writer.WriteLine($"{DateTimeOffset.UtcNow:O} [{kind}] {message}"); }
             catch (Exception ex)
@@ -41,6 +42,9 @@ internal sealed class CaptureAttemptLog : IDisposable
         _netCon.OutputReceived -= _console;
         lock (_gate)
         {
+            if (_disposed)
+                return;
+            _disposed = true;
             try { _writer.Dispose(); }
             catch (Exception ex) { _reportFailure($"Attempt 文本日志关闭失败：{ex.Message}"); }
         }

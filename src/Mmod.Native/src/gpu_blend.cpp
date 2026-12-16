@@ -40,6 +40,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   uint w, h; AccTex.GetDimensions(w, h);
   if (id.x >= w || id.y >= h) return;
   float3 rgb = saturate(AccTex[id.xy].rgb);
+#ifdef SVR_LINEAR
+  rgb = pow(rgb, 1.0f / 2.2f);
+#endif
   uint r = (uint)(rgb.r * 255.0f + 0.5f);
   uint g = (uint)(rgb.g * 255.0f + 0.5f);
   uint b = (uint)(rgb.b * 255.0f + 0.5f);
@@ -60,7 +63,11 @@ void main(uint3 id : SV_DispatchThreadID) {
   float g = (float)((p >> 8) & 255) / 255.0f;
   float r = (float)((p >> 16) & 255) / 255.0f;
   float4 a = AccTex[id.xy];
-  AccTex[id.xy] = float4(a.rgb + float3(r, g, b) * Weight, 1.0);
+  float3 rgb = float3(r, g, b);
+#ifdef SVR_LINEAR
+  rgb = pow(rgb, 2.2f);
+#endif
+  AccTex[id.xy] = float4(a.rgb + rgb * Weight, 1.0);
 }
 )";
 
@@ -200,9 +207,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-HRESULT CompileCs(const char* src, const char* entry, ID3DBlob** blob) {
+HRESULT CompileCs(const char* src, const char* entry, ID3DBlob** blob, const D3D_SHADER_MACRO* defines = nullptr) {
   ComPtr<ID3DBlob> error;
-  HRESULT hr = D3DCompile(src, strlen(src), nullptr, nullptr, nullptr, entry, "cs_5_0",
+  HRESULT hr = D3DCompile(src, strlen(src), nullptr, defines, nullptr, entry, "cs_5_0",
                           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, blob, &error);
   return hr;
 }
@@ -294,7 +301,7 @@ static bool CreateFloatTexture(GpuBlendContext* ctx,
   return true;
 }
 
-GpuBlendContext* GpuBlendCreate(int width, int height, int /*blend_frames*/) {
+GpuBlendContext* GpuBlendCreate(int width, int height, bool svr_linear) {
   if (width <= 0 || height <= 0) return nullptr;
 
   auto* ctx = new GpuBlendContext();
@@ -314,10 +321,12 @@ GpuBlendContext* GpuBlendCreate(int width, int height, int /*blend_frames*/) {
     return nullptr;
   }
 
+  const D3D_SHADER_MACRO linear_defines[] = {{"SVR_LINEAR", "1"}, {nullptr, nullptr}};
+  const auto* defines = svr_linear ? linear_defines : nullptr;
   ComPtr<ID3DBlob> clear_blob, accum_blob, pack_blob;
   if (FAILED(CompileCs(kClearCs, "main", &clear_blob)) ||
-      FAILED(CompileCs(kAccumulateCsV2, "main", &accum_blob)) ||
-      FAILED(CompileCs(kPackCs, "main", &pack_blob))) {
+      FAILED(CompileCs(kAccumulateCsV2, "main", &accum_blob, defines)) ||
+      FAILED(CompileCs(kPackCs, "main", &pack_blob, defines))) {
     delete ctx;
     return nullptr;
   }
@@ -375,7 +384,11 @@ GpuBlendContext* GpuBlendCreate(int width, int height, int /*blend_frames*/) {
   cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
   ctx->device->CreateBuffer(&cbd, nullptr, &ctx->weight_cb);
 
-  if (!ctx->input_tex || !ctx->acc_tex || !ctx->out_tex || !ctx->cs_accum) {
+  if (!ctx->cs_clear || !ctx->cs_accum || !ctx->cs_pack ||
+      !ctx->input_tex || !ctx->input_srv ||
+      !ctx->acc_tex || !ctx->acc_uav ||
+      !ctx->out_tex || !ctx->out_uav || !ctx->out_staging ||
+      !ctx->weight_cb) {
     delete ctx;
     return nullptr;
   }

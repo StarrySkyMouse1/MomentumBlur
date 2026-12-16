@@ -15,32 +15,37 @@ public sealed class UserSettingsStore
 
     public UserSettingsStore()
     {
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            ProjectConstants.AppDataFolderName);
+        var dir = AppDataPaths.DataRoot;
         Directory.CreateDirectory(dir);
-        _settingsPath = Path.Combine(dir, ProjectConstants.SettingsFileName);
+        _settingsPath = AppDataPaths.SettingsFilePath;
     }
 
     public UserSettings Load()
     {
         if (!File.Exists(_settingsPath))
         {
-            return new UserSettings();
+            return CreateDefaults();
         }
 
         try
         {
             var json = File.ReadAllText(_settingsPath);
-            var settings = JsonSerializer.Deserialize<UserSettings>(json, JsonOptions) ?? new UserSettings();
+            var settings = JsonSerializer.Deserialize<UserSettings>(json, JsonOptions) ?? CreateDefaults();
             SettingsMigration.Normalize(settings);
             return settings;
         }
         catch
         {
-            return new UserSettings();
+            return CreateDefaults();
         }
     }
+
+    private static UserSettings CreateDefaults() => new()
+    {
+        SupersamplingMultiplier = ProjectConstants.DefaultSvrSupersamplingMultiplier,
+        Exposure = ProjectConstants.DefaultSvrExposure,
+        MotionBlurWeightMode = MotionBlurWeightMode.SvrExposure,
+    };
 
     public void Save(UserSettings settings)
     {

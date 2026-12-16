@@ -309,22 +309,6 @@
     </Style>
 
     <!-- ==================================================================
-         标题栏顶层模式开关（OBS / TGA）
-         位于 ui:TitleBar.Header 这一可交互内容槽内，不覆盖 TitleBar 的
-         ControlTemplate。度量收窄以适配标题栏高度；选中态由
-         BooleanToControlAppearanceConverter(ConverterParameter='titlebar')
-         与 BooleanToThemeBrushConverter 表达，颜色全部来自主题/强调色资源。
-         ================================================================== -->
-    <Style x:Key="AppTitleModeSegmentButton" TargetType="{x:Type ui:Button}"
-           BasedOn="{StaticResource DefaultUiButtonStyle}">
-        <Setter Property="Margin" Value="4,0,0,0" />
-        <Setter Property="MinWidth" Value="56" />
-        <Setter Property="Padding" Value="10,2,10,2" />
-        <Setter Property="VerticalAlignment" Value="Center" />
-        <Setter Property="HorizontalContentAlignment" Value="Center" />
-    </Style>
-
-    <!-- ==================================================================
          列表 / 树 容器：只设内边距，模板由框架隐式样式提供
          注意：TreeView / CheckBox / Separator / ComboBox 在 WPF-UI 4.3.0 中
          只有隐式样式、没有 ui: 前缀类，因此这里必须用原生标签类型。

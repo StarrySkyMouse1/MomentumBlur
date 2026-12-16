@@ -5,6 +5,7 @@ using Mmod.Core.Native;
 
 namespace Mmod.Core.Services;
 
+// Used by the standalone video smoke command.
 public sealed class ObsSynthesisService
 {
     public sealed record Progress(int Done, int Total);
@@ -96,7 +97,7 @@ public sealed class ObsSynthesisService
                 if (code != 0)
                 {
                     throw new InvalidOperationException(
-                        $"OBS 合成失败: {MmodNativeInterop.GetErrorString(error != 0 ? error : code)}");
+                        $"视频合成失败: {MmodNativeInterop.GetErrorString(error != 0 ? error : code)}");
                 }
             }
             finally

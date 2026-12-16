@@ -24,6 +24,18 @@ public sealed class MomentumProcessController : IGameProcessController, IAsyncDi
     public const int DefaultNetConPort = 29071;
     public const string DefaultNetConPassword = "mmod_record_local";
     public const string DefaultLanguage = "schinese";
+    public const string OfflineBackendUrl = "http://127.0.0.1:1";
+    public const string OfflineWebSocketUrl = "ws://127.0.0.1:1";
+    public const string OfflineFrontendUrl = "http://127.0.0.1:1";
+
+    /// <summary>
+    /// Builds launch arguments with process-scoped, non-archived offline isolation
+    /// (sv_lan + unreachable loopback API endpoints) so the launched game never
+    /// connects to Momentum online services and never writes those endpoints to config.cfg.
+    /// </summary>
+    public static string BuildLaunchArguments(int netConPort, string netConPassword) =>
+        $"-console -novid -language {DefaultLanguage} -netconport {netConPort} -netconpassword {netConPassword} " +
+        $"+sv_lan 1 +mom_api_url_backend {OfflineBackendUrl} +mom_api_ws_url {OfflineWebSocketUrl} +mom_api_url_frontend {OfflineFrontendUrl}";
 
     /// <summary>复用探测时每个候选凭据等待 NetCon 连接的最长时间（避免无 NetCon 服务的实例拖慢启动）。</summary>
     private static readonly TimeSpan AttachConnectTimeout = TimeSpan.FromSeconds(5);
@@ -48,6 +60,8 @@ public sealed class MomentumProcessController : IGameProcessController, IAsyncDi
     public int? ProcessId => Process is { HasExited: false } ? Process.Id : null;
     public DateTime? ProcessStartTimeUtc { get; private set; }
     public string? ExePath { get; private set; }
+    public int? ActiveNetConPort { get; private set; }
+    public string? ActiveNetConPassword { get; private set; }
 
     /// <summary>Completes when the game process exits (faulted on WaitForExit failure).</summary>
     public Task ExitTask => _exit.Task;
@@ -64,9 +78,10 @@ public sealed class MomentumProcessController : IGameProcessController, IAsyncDi
 
         var exe = Path.Combine(gameRoot, "bin", "win64", "momentum.exe");
         if (!File.Exists(exe)) throw new FileNotFoundException("未找到 Momentum Mod 可执行文件。", exe);
+        RecordingMinimalUiService.EnsureInstalled(gameRoot);
         var startInfo = new ProcessStartInfo(
             exe,
-            $"-console -novid -language {DefaultLanguage} -netconport {DefaultNetConPort} -netconpassword {DefaultNetConPassword}")
+            BuildLaunchArguments(DefaultNetConPort, DefaultNetConPassword))
         {
             WorkingDirectory = gameRoot,
             UseShellExecute = true,
@@ -91,6 +106,8 @@ public sealed class MomentumProcessController : IGameProcessController, IAsyncDi
             throw new InvalidOperationException($"Momentum Mod 在 NetCon 连接完成前退出（退出代码 {Process.ExitCode}）。");
         }
         await connect;
+        ActiveNetConPort = DefaultNetConPort;
+        ActiveNetConPassword = DefaultNetConPassword;
     }
 
     /// <summary>
@@ -124,6 +141,8 @@ public sealed class MomentumProcessController : IGameProcessController, IAsyncDi
             try
             {
                 await NetCon.ConnectAsync(port, password, AttachConnectTimeout, token);
+                ActiveNetConPort = port;
+                ActiveNetConPassword = password;
                 return AttachTo(match);
             }
             catch (OperationCanceledException)
@@ -146,7 +165,9 @@ public sealed class MomentumProcessController : IGameProcessController, IAsyncDi
             return ReuseProbeResult.NoProcessFound;
         }
 
-        var exePath = match.MainModule?.FileName ?? Path.Combine(gameRoot, "bin", "win64", "momentum.exe");
+        string exePath;
+        try { exePath = match.MainModule?.FileName ?? Path.Combine(gameRoot, "bin", "win64", "momentum.exe"); }
+        catch { exePath = Path.Combine(gameRoot, "bin", "win64", "momentum.exe"); }
         match.Dispose();
         var tried = string.Join("、", candidates.Select(c => c.Port.ToString()));
         throw new InvalidOperationException(
@@ -212,11 +233,18 @@ public sealed class MomentumProcessController : IGameProcessController, IAsyncDi
 
     private static Process? FindRunningGameProcess(string gameRoot)
     {
-        var exe = Path.Combine(gameRoot, "bin", "win64", "momentum.exe");
+        var exe = Path.GetFullPath(Path.Combine(gameRoot, "bin", "win64", "momentum.exe"));
+        Process? matched = null;
         try
         {
             foreach (var candidate in Process.GetProcessesByName("momentum"))
             {
+                if (matched is not null)
+                {
+                    candidate.Dispose();
+                    continue;
+                }
+
                 var keep = false;
                 try
                 {
@@ -224,7 +252,7 @@ public sealed class MomentumProcessController : IGameProcessController, IAsyncDi
                     {
                         var fileName = candidate.MainModule?.FileName;
                         if (!string.IsNullOrEmpty(fileName) &&
-                            string.Equals(fileName, exe, StringComparison.OrdinalIgnoreCase))
+                            string.Equals(Path.GetFullPath(fileName), exe, StringComparison.OrdinalIgnoreCase))
                         {
                             keep = true;
                         }
@@ -236,15 +264,16 @@ public sealed class MomentumProcessController : IGameProcessController, IAsyncDi
                 }
 
                 if (keep)
-                    return candidate;
-                candidate.Dispose();
+                    matched = candidate;
+                else
+                    candidate.Dispose();
             }
         }
         catch
         {
             // 进程快照失败：视为无匹配
         }
-        return null;
+        return matched;
     }
 
     private static bool IsProcessAlive(Process process)

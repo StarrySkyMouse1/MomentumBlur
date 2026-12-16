@@ -185,8 +185,11 @@ public sealed class MediaProbe : IMediaProbe
         ulong duration;
         if (version == 1)
         {
-            // version 1: 8-byte creation/modification, 4-byte timescale, 8-byte duration
-            fs.Position = mvhd.Value.Offset + 16;
+            // version 1: 4-byte version/flags, 8-byte creation, 8-byte modification,
+            // 4-byte timescale (offset 20), 8-byte duration (offset 24).
+            if (mvhd.Value.Size < 32)
+                return null;
+            fs.Position = mvhd.Value.Offset + 20;
             Span<byte> v1 = stackalloc byte[12];
             if (fs.Read(v1) < 12)
                 return null;
@@ -217,6 +220,8 @@ public sealed class MediaProbe : IMediaProbe
         // tkhd: header(4) + creation/modification/ID/reserved/duration (v0=20, v1=32)
         //       + reserved(8) + layer/group/volume/reserved(8) + matrix(36) → width/height.
         var widthOffset = version == 1 ? 88 : 76;
+        if (read < widthOffset + 8 || tkhd.Value.Size < widthOffset + 8)
+            return null;
         var width = ReadU32(buf, widthOffset) >> 16;
         var height = ReadU32(buf, widthOffset + 4) >> 16;
         return ((int)width, (int)height);
@@ -239,7 +244,9 @@ public sealed class MediaProbe : IMediaProbe
         ulong duration;
         if (version == 1)
         {
-            fs.Position = mdhd.Value.Offset + 16;
+            if (mdhd.Value.Size < 32)
+                return null;
+            fs.Position = mdhd.Value.Offset + 20;
             Span<byte> v1 = stackalloc byte[12];
             if (fs.Read(v1) < 12)
                 return null;

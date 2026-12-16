@@ -7,10 +7,10 @@
 
 | 文件 | 职责 |
 |------|------|
-| `src/session.cpp` | Session 生命周期、权重构建（Legacy Gaussian / Shutter Angle）、MF 编码 |
+| `src/session.cpp` | Session 生命周期、SVR 时间采样、旧任务权重兼容、MF 编码 |
 | `src/gpu_blend.cpp` | D3D11 累加 + GPU 画质处理 shader（motion-adaptive / lowpass / deband / shimmer） |
 | `src/frame_processing.cpp` | CPU 画质处理参考实现（GPU 初始化失败时的 fallback，数学与 shader 一致） |
-| `include/mmod_native.h` | C ABI：`MmodEffectDescV1` 效果描述数组 + `target_bitrate` + `motion_blur_mode` / `shutter_angle` |
+| `include/mmod_native.h` | C ABI：`MmodEffectDescV1` 效果描述数组 + `target_bitrate` + 旧任务权重参数及 `mmod_session_create_svr` |
 
 ## 处理顺序（固定逻辑阶段，不依赖 UI 排序）
 

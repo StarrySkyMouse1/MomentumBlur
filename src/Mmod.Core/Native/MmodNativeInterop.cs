@@ -53,6 +53,9 @@ internal static class MmodNativeInterop
     internal static extern IntPtr mmod_session_create(ref SessionDesc desc, out int outError);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr mmod_session_create_svr(ref SessionDesc desc, out int outError);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int mmod_session_submit_bgra(IntPtr session, byte[] bgra, int stride);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]

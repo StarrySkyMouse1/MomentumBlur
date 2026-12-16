@@ -3,12 +3,13 @@ namespace Mmod.Core.Models;
 /// <summary>
 /// Motion blur weight window mode. LegacyGaussianExposure preserves the
 /// historical Gaussian-sigma behaviour driven by <c>Exposure</c>; ShutterAngle
-/// uses a centered box window proportional to a physical shutter angle.
+/// uses a centered box window. SvrExposure integrates the end of each output period in linear light.
 /// </summary>
 public enum MotionBlurWeightMode
 {
     LegacyGaussianExposure = 0,
     ShutterAngle = 1,
+    SvrExposure = 2,
 }
 
 public enum VideoProcessingParameterKind
