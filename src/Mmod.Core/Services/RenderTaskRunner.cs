@@ -77,6 +77,7 @@ public sealed class RenderTaskRunner : IAsyncDisposable
                 {
                     Status = $"任务环境变化（{task.MapName}），正在重建游戏会话…"; Changed?.Invoke();
                     await ShutdownOwnedGameAsync(game, token);
+                    RestoreGameSettings(currentCompatibility.NormalizedGameRoot);
                     game = null;
                     currentCompatibility = null;
                 }
@@ -164,6 +165,8 @@ public sealed class RenderTaskRunner : IAsyncDisposable
         finally
         {
             if (game is not null) await game.DisposeAsync();
+            if (currentCompatibility is not null)
+                RestoreGameSettings(currentCompatibility.NormalizedGameRoot);
             IsRunning = false;
             RuntimeSnapshot = CaptureRuntimeSnapshot.Empty;
             _cts?.Dispose();
@@ -212,6 +215,20 @@ public sealed class RenderTaskRunner : IAsyncDisposable
         finally
         {
             _repository.ClearRunnerSession();
+        }
+    }
+
+    private void RestoreGameSettings(string root)
+    {
+        try
+        {
+            var recovery = new GameSettingsRecovery(root);
+            if (recovery.Pending && !GameSettingsRecovery.GameRunning())
+                recovery.Restore();
+        }
+        catch (Exception ex)
+        {
+            CriticalAlert?.Invoke("游戏设置待恢复", $"请退出游戏后在设置页点击「恢复游戏设置」。{ex.Message}");
         }
     }
 

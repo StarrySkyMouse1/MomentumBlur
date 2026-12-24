@@ -3,7 +3,28 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
       xmlns:vm="clr-namespace:Mmod.App.ViewModels">
-    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <!-- The navigation frame measures its content inside another ScrollViewer.
+         Keep scrolling local and reserve a non-overlay track on the right. -->
+    <ScrollViewer x:Name="SettingsScroll"
+                  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <ScrollViewer.Template>
+            <ControlTemplate TargetType="ScrollViewer">
+                <Grid Background="Transparent">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <ScrollContentPresenter x:Name="PART_ScrollContentPresenter"
+                                            CanContentScroll="False" ContentSource="Content"/>
+                    <ScrollBar x:Name="PART_VerticalScrollBar" Grid.Column="1"
+                               Orientation="Vertical" Style="{x:Null}" Width="16"
+                               Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}"
+                               Maximum="{TemplateBinding ScrollableHeight}"
+                               ViewportSize="{TemplateBinding ViewportHeight}"
+                               Value="{Binding VerticalOffset, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"/>
+                </Grid>
+            </ControlTemplate>
+        </ScrollViewer.Template>
         <StackPanel Margin="16,12,16,16">
             <ui:TextBlock Style="{StaticResource AppPageTitle}" Text="设置"/>
             <ui:TextBlock Margin="0,2,0,10" Style="{StaticResource AppCaptionMuted}"
@@ -14,6 +35,60 @@
                         ToolTip="{Binding ReadinessToolTip}"
                         IsClosable="False"
                         IsOpen="True"/>
+
+            <Expander Header="录制时会修改哪些游戏设置？" Margin="0,0,0,12"
+                      IsExpanded="{Binding CommandsExpanded, Mode=TwoWay}" HorizontalContentAlignment="Stretch">
+                <StackPanel Margin="12,8,12,12">
+                    <DockPanel Margin="0,0,0,6">
+                        <ui:Button DockPanel.Dock="Right" Content="刷新" Command="{Binding RefreshGameCommandsCommand}"/>
+                        <ui:TextBlock Text="{Binding CommandSummary}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <ui:TextBlock Style="{StaticResource AppCaptionMuted}" TextWrapping="Wrap" Margin="0,0,0,12"
+                        Text="按当前设置预览新任务。已有任务使用各自的参数。文件值来自磁盘，可能与游戏中不同。恢复记录仅保留待核对的改动，— 表示无对应数据。"/>
+                    <Grid Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="224"/>
+                            <ColumnDefinition Width="78"/>
+                            <ColumnDefinition Width="130"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock FontWeight="SemiBold" Text="新任务指令"/>
+                        <TextBlock Grid.Column="1" FontWeight="SemiBold" Text="文件值"/>
+                        <TextBlock Grid.Column="2" FontWeight="SemiBold" Text="原值 → 录制值"/>
+                        <TextBlock Grid.Column="3" FontWeight="SemiBold" Text="作用"/>
+                    </Grid>
+                    <ItemsControl ItemsSource="{Binding GameCommands}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border BorderThickness="0,1,0,0" BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}" Padding="0,6">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="224"/>
+                                            <ColumnDefinition Width="78"/>
+                                            <ColumnDefinition Width="130"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock FontFamily="Consolas" FontSize="13" TextWrapping="Wrap" Text="{Binding Command}"/>
+                                        <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{Binding Saved}"/>
+                                        <TextBlock Grid.Column="2" TextWrapping="Wrap" Text="{Binding History}"/>
+                                        <TextBlock Grid.Column="3" TextWrapping="Wrap" Text="{Binding Detail}"/>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <ui:TextBlock Style="{StaticResource AppCaptionMuted}" Margin="0,8,0,0" TextWrapping="Wrap"
+                        Text="收尾时按记录恢复原值。读取不到的可选项会跳过，sv_cheats 和 host_framerate 读不到原值时回退到 0。cl_drawhud 和 sv_lan 按上表处理。"/>
+                    <ui:TextBlock Style="{StaticResource AppCardTitle}" Margin="0,16,0,6" Text="启动参数与回放操作"/>
+                    <ui:TextBlock TextWrapping="Wrap" Text="仅在工具启动游戏时使用以下参数，连接密码已隐藏。离线接口地址也用于启用录制专用的精简 HUD。"/>
+                    <TextBlock FontFamily="Consolas" FontSize="13" Margin="0,6,0,10" TextWrapping="Wrap" Text="{Binding LaunchPreview}"/>
+                    <ui:TextBlock TextWrapping="Wrap" Text="退出大厅并切图　mom_lobby_leave → map &quot;地图名&quot;"/>
+                    <ui:TextBlock TextWrapping="Wrap" Text="开始采集并播放　startmovie mmod_tga/序列前缀 tga → mom_tv_replay_watch &quot;回放路径&quot;"/>
+                    <ui:TextBlock TextWrapping="Wrap" Text="停止采集　endmovie　·　关闭工具启动的游戏　quit"/>
+                    <ui:TextBlock Style="{StaticResource AppCaptionMuted}" Margin="0,8,0,0" TextWrapping="Wrap"
+                        Text="恢复大厅开关不会重新加入已退出的房间。若游戏异常退出，可在下方「录制路径」中恢复游戏设置。"/>
+                </StackPanel>
+            </Expander>
 
             <!-- 双栏自适应布局：左栏录制与编码配置，右栏软件数据与缓存汇总 -->
             <Grid>
@@ -67,6 +142,9 @@
                                            Command="{Binding CreateJunctionCommand}"/>
                                 <ui:Button Margin="0,0,8,4" Content="取消链接"
                                            Command="{Binding RemoveJunctionCommand}"/>
+                                <ui:Button Margin="0,0,8,4" Content="恢复游戏设置"
+                                           ToolTip="退出游戏后恢复录制前的设置，保留之后手动更改的数值"
+                                           Command="{Binding RestoreGameSettingsCommand}"/>
                                 <ui:Button Margin="0,0,8,4" Content="打开 ImDisk"
                                            Command="{Binding OpenImDiskCommand}"/>
                                 <ui:Button Margin="0,0,0,4"

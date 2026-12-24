@@ -14,10 +14,13 @@ public sealed class CaptureConVarScope
     private readonly Action<string, string> _log;
     private readonly List<CapturedConVar> _captured = [];
 
-    public CaptureConVarScope(INetConClient netCon, Action<string, string> log)
+    private readonly GameSettingsRecovery? _recovery;
+
+    public CaptureConVarScope(INetConClient netCon, Action<string, string> log, GameSettingsRecovery? recovery = null)
     {
         _netCon = netCon;
         _log = log;
+        _recovery = recovery;
     }
 
     public async Task CaptureOriginalAsync(string name, CancellationToken token)
@@ -28,10 +31,10 @@ public sealed class CaptureConVarScope
         var original = await TryReadAsync(name, token);
         if (original is null)
         {
-            _log("Warning", $"录制环境：无法可靠读取 {name} 原值，结束后不会恢复该变量。");
-            return;
+            throw new InvalidOperationException($"无法读取 {name} 原值，已停止录制以保护游戏设置。");
         }
 
+        _recovery?.Remember(name, original.Value, 0);
         _captured.Add(new CapturedConVar(name, original.Value));
         _log("Info", $"录制环境：已记录 {name} 原值 {Format(original.Value)}");
     }
@@ -130,6 +133,7 @@ public sealed class CaptureConVarScope
 
     private async Task SetCapturedAsync(string name, double originalValue, double value, CancellationToken token)
     {
+        _recovery?.Remember(name, originalValue, value);
         _captured.Add(new CapturedConVar(name, originalValue));
         await _netCon.ExecuteAsync($"{name} {Format(value)}", CommandTimeout, token);
         _log("Info", $"录制环境：{name} {Format(value)}（原值 {Format(originalValue)}）");

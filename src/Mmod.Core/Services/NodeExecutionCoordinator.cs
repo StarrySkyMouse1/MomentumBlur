@@ -274,7 +274,8 @@ public sealed class NodeExecutionCoordinator
         if (!ctx.Game.NetCon.IsConnected)
             throw new RecordingStageException(RecordingFailureKind.NetConLost, "NetCon 未连接。");
 
-        var captureEnvironment = new CaptureConVarScope(ctx.Game.NetCon, ctx.Log);
+        var captureEnvironment = new CaptureConVarScope(ctx.Game.NetCon, ctx.Log,
+            ctx.Game is MomentumProcessController ? new GameSettingsRecovery(ctx.Settings.GameRootPath) : null);
         try
         {
             var gameSessionChanged = !string.Equals(

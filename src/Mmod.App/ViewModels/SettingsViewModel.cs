@@ -23,6 +23,8 @@ public partial class SettingsViewModel : ObservableObject
         _store = store;
         _settings = _store.Load();
         ApplyFrom(_settings);
+        if (!string.IsNullOrWhiteSpace(GameRootPath))
+            RestoreSettings(manual: false);
     }
 
     [ObservableProperty] private int supersamplingMultiplier;
@@ -240,6 +242,7 @@ public partial class SettingsViewModel : ObservableObject
 
         _settings = Snapshot();
         _store.Save(_settings);
+        if (CommandsExpanded) RefreshGameCommands();
         RefreshJunctionState();
         RefreshReadiness();
     }
@@ -288,6 +291,34 @@ public partial class SettingsViewModel : ObservableObject
             ? $"已选择内存盘监视目录：{ramCheck.Message}"
             : $"警告：{ramCheck.Message}";
     });
+
+    [RelayCommand]
+    private void RestoreGameSettings() => RestoreSettings(manual: true);
+
+    private void RestoreSettings(bool manual)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(GameRootPath))
+                throw new InvalidOperationException("请先选择游戏根目录。");
+            var recovery = new GameSettingsRecovery(GameRootPath);
+            if (!manual && !recovery.Pending) return;
+            if (GameSettingsRecovery.GameRunning())
+                throw new InvalidOperationException("请先退出 Momentum Mod，再点击「恢复游戏设置」。");
+            var lobbyOnly = !recovery.Pending;
+            if (manual && System.Windows.MessageBox.Show(
+                lobbyOnly ? "没有待恢复的录制记录。是否仅重新开启自动加入同地图大厅？" :
+                    "恢复仍为录制值的游戏设置？其他设置将保持不变。",
+                "恢复游戏设置", System.Windows.MessageBoxButton.YesNo,
+                System.Windows.MessageBoxImage.Question) != System.Windows.MessageBoxResult.Yes) return;
+            StatusText = recovery.Restore(lobbyOnly);
+            if (CommandsExpanded) RefreshGameCommands();
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"游戏设置未恢复：{ex.Message}";
+        }
+    }
 
     [RelayCommand]
     private void BrowseGameRoot() => PickFolder("选择游戏根目录", GameRootPath, v => GameRootPath = v);

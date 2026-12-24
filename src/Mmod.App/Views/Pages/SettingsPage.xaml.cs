@@ -1,5 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Media;
 
 namespace Mmod.App.Views.Pages;
 
@@ -19,6 +21,19 @@ public partial class SettingsPage : Page
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        // WPF UI wraps the page in a scrolling navigation presenter. Its
+        // viewport, unlike the page's desired height, stays within the window.
+        for (var parent = VisualTreeHelper.GetParent(this); parent != null; parent = VisualTreeHelper.GetParent(parent))
+        {
+            if (parent is not ScrollViewer viewport) continue;
+            SettingsScroll.SetBinding(MaxHeightProperty, new Binding(nameof(ScrollViewer.ViewportHeight))
+            {
+                Source = viewport,
+                Mode = BindingMode.OneWay
+            });
+            break;
+        }
+
         if (Window.GetWindow(this) is MainWindow main)
         {
             DataContext = main.ViewModel.Settings;

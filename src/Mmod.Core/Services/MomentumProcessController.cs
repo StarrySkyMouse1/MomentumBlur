@@ -70,6 +70,9 @@ public sealed class MomentumProcessController : IGameProcessController, IAsyncDi
 
     public async Task StartAsync(string gameRoot, CancellationToken token)
     {
+        var recovery = new GameSettingsRecovery(gameRoot);
+        if (recovery.Pending && !GameSettingsRecovery.GameRunning())
+            recovery.Restore();
         var reuse = await TryReuseExistingAsync(gameRoot, DefaultNetConPort, DefaultNetConPassword, token);
         if (reuse == ReuseProbeResult.Connected)
             return;
